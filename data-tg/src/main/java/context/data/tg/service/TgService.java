@@ -19,6 +19,7 @@ import jakarta.annotation.PreDestroy;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.concurrent.ExecutionException;
 
 @Slf4j
 @Service
@@ -90,17 +91,21 @@ public class TgService {
 
     @Scheduled(fixedDelay = 1000)
     private void handleMessages() {
-        for (int i = 0; i < 100; i++) {
-            TdApi.Message message = null;//messages.pollFirst();
-            if (message == null) {
-                break;
+        try {
+            for (int i = 0; i < 100; i++) {
+                TdApi.Message message = null;//messages.pollFirst();
+                if (message == null) {
+                    break;
+                }
+                TdApi.MessageContent content = message.content;
+                if (content instanceof TdApi.MessageText) {
+                    TdApi.MessageText mt = (TdApi.MessageText) content;
+                    TdApi.Chat chat = client.send(new TdApi.GetChat(message.chatId)).get();
+                    log.info("Incoming text message:\n[\n\ttitle: {},\n\tmessage: {}\n]", chat.title, mt.text.text);
+                }
             }
-            TdApi.MessageContent content = message.content;
-            if (content instanceof TdApi.MessageText) {
-                TdApi.MessageText mt = (TdApi.MessageText) content;
-                TdApi.Chat chat = client.send(new TdApi.GetChat(message.chatId));
-                log.info("Incoming text message:\n[\n\ttitle: {},\n\tmessage: {}\n]", chat.title, mt.text.text);
-            }
+        } catch (InterruptedException | ExecutionException e) {
+            log.error("tdlight execution exception", e);
         }
     }
 

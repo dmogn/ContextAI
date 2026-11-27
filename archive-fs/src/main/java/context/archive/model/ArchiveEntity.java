@@ -1,12 +1,14 @@
 package context.archive.model;
 
 import jakarta.persistence.*;
-import lombok.Data;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.io.Serial;
 import java.io.Serializable;
 
-@Data
+@Getter
+@Setter
 @Entity
 public class ArchiveEntity implements Serializable {
 

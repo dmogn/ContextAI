@@ -25,6 +25,7 @@
         <commons-compress.version>1.28.0</commons-compress.version>
         <xz.version>1.12</xz.version>
         <zip4j.version>2.11.6</zip4j.version>
+        <tdlight.version>3.5.9+td.1.8.68</tdlight.version>
     </properties>
 
     <modules>
@@ -32,9 +33,9 @@
         <module>archive-api</module>
         <module>archive-fs</module>
         <module>model-api</module>
-        <!--<module>data-tg</module>-->
+        <module>data-tg</module>
         <module>context-app</module>
-        <!--<module>loader-app</module>-->
+        <module>loader-app</module>
     </modules>
 
     <!--
