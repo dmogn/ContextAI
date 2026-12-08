@@ -10,13 +10,17 @@ import java.util.UUID;
 
 public interface MediaService {
 
-    Optional<Media> findById(UUID id);
+    Optional<Media> findById(UUID mediaId);
 
     void saveContent(Media media, byte[] bytes);
 
     void updateMetadata(Media media);
 
-    byte[] getContent(UUID id);
+    byte[] getContent(UUID mediaId);
 
-    Iterator<Pair<Media, byte[]>> bucketIteratorInNaturalOrder(Bucket bucket);
+    Iterator<Pair<Media, byte[]>> mediaIteratorInNaturalOrder(Bucket bucket);
+
+    Optional<Bucket> getMediaChannel(Media media);
+
+    Optional<Bucket> getBucketMetadata(UUID bucketId);
 }

@@ -23,7 +23,7 @@ public class FSMediaServiceImpl implements MediaService {
     private final ArrayList<StorageService> storageServices = new ArrayList<>();
 
     @Override
-    public Optional<Media> findById(UUID id) {
+    public Optional<Media> findById(UUID mediaId) {
         //TODO
         //return mediaRepository.findById(id);
         throw new IllegalStateException("Not yet implemented");
@@ -53,18 +53,23 @@ public class FSMediaServiceImpl implements MediaService {
     }
 
     @Override
-    public byte[] getContent(UUID id) {
-        //TODO
-        throw new IllegalStateException("Not yet implemented");
-    }
-
-    public Bucket getMediaChannel(Media media) {
+    public byte[] getContent(UUID mediaId) {
         //TODO
         throw new IllegalStateException("Not yet implemented");
     }
 
     @Override
-    public Iterator<Pair<Media, byte[]>> bucketIteratorInNaturalOrder(Bucket bucket) {
+    public Optional<Bucket> getMediaChannel(Media media) {
+        //TODO
+        throw new IllegalStateException("Not yet implemented");
+    }
+
+    public Optional<Bucket> getBucketMetadata(UUID bucketId) {
+        return Optional.empty();
+    }
+
+    @Override
+    public Iterator<Pair<Media, byte[]>> mediaIteratorInNaturalOrder(Bucket bucket) {
         return new FSBucketNOIterator(bucket, mediaRepository);
     }
 }
