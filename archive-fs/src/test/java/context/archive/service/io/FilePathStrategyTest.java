@@ -54,7 +54,7 @@ class FilePathStrategyTest {
 
         assertThat(segments).hasSize(16);
         assertThat(segments[segments.length - 1]).isEqualTo(SAMPLE_HEX + ".bin");
-        assertThat(segments).filteredOn(segment -> segment.isEmpty()).isEmpty();
+        assertThat(segments).filteredOn(String::isEmpty).isEmpty();
     }
 
     @Test

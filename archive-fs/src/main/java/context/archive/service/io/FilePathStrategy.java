@@ -2,7 +2,6 @@ package context.archive.service.io;
 
 import java.io.File;
 import java.nio.ByteBuffer;
-import java.util.Base64;
 import java.util.UUID;
 
 public class FilePathStrategy {
