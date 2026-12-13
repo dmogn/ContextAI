@@ -1,32 +1,28 @@
 package context.archive.config;
 
-import context.archive.model.Storage;
 import lombok.Getter;
-import org.springframework.beans.factory.annotation.Value;
+import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 
+import java.util.ArrayList;
 import java.util.List;
 
 @Getter
+@Setter
 @Configuration
 @ConfigurationProperties(prefix = "context.archive.fs")
 public class ArchiveConfig {
 
-    @Value("${verifyChecksum:true}")
-    private boolean verifyChecksum;
+    private boolean verifyChecksum = true;
 
-    @Value("${sizeLimitForSeparatedFile:256*1024}")
-    private long sizeLimitForSeparatedFile;
+    private long sizeLimitForSeparatedFile = 256 * 1024;
 
-    @Value("${sizeLimitForArchive:256*1024*1024}")
-    private long sizeLimitForArchive;
+    private long sizeLimitForArchive = 256 * 1024 * 1024;
 
-    @Value("${countLimitForArchive:256*1024}")
-    private long countLimitForArchive;
+    private long countLimitForArchive = 16 * 1024;
 
-    @Value("${countLimitForFileSystemFolder:512}")
-    private int countLimitForFileSystemFolder;
+    private int countLimitForFileSystemFolder = 512;
 
-    private List<Storage> storages;
+    private List<ConfigArchive> archives = new ArrayList<>();
 }
