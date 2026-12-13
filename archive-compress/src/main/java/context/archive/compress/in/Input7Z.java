@@ -14,7 +14,6 @@ public class Input7Z implements InputNaturalOrderIterator {
     private final SevenZFile zipFile;
 
     public Input7Z(File file) throws IOException {
-
         this.zipFile = new SevenZFile(file);
     }
 

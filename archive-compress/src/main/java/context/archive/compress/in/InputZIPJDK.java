@@ -2,6 +2,7 @@ package context.archive.compress.in;
 
 import org.springframework.data.util.Pair;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -28,9 +29,16 @@ public class InputZIPJDK implements InputNaturalOrderIterator {
             return Optional.empty();
         } else {
             String filename = zipEntry.getName();
-            byte[] bytes = in.readNBytes((int) zipEntry.getSize());
+            // entries of a streamed archive carry no size in the local header (getSize() == -1),
+            // so the content is read until the end of the current entry
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                bytes.write(buffer, 0, read);
+            }
             in.closeEntry();
-            return Optional.of(Pair.of(filename, bytes));
+            return Optional.of(Pair.of(filename, bytes.toByteArray()));
         }
     }
 
