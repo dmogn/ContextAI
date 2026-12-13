@@ -56,6 +56,5 @@ public class MediaEntity implements Serializable {
     private String filePath;
 
     @Column(name = "create_datetime", nullable = false)
-    @Temporal(TemporalType.TIMESTAMP)
     private LocalDateTime createDatetime;
 }

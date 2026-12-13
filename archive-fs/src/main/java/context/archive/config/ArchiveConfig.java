@@ -13,7 +13,7 @@ import java.util.List;
 @ConfigurationProperties(prefix = "context.archive.fs")
 public class ArchiveConfig {
 
-    @Value("${verifyChecksum:true")
+    @Value("${verifyChecksum:true}")
     private boolean verifyChecksum;
 
     @Value("${sizeLimitForSeparatedFile:256*1024}")
@@ -25,7 +25,7 @@ public class ArchiveConfig {
     @Value("${countLimitForArchive:256*1024}")
     private long countLimitForArchive;
 
-    @Value("${countLimitForArchive:512}")
+    @Value("${countLimitForFileSystemFolder:512}")
     private int countLimitForFileSystemFolder;
 
     private List<Storage> storages;

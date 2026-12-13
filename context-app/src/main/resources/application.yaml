@@ -18,7 +18,6 @@ spring:
           order_inserts: true
           batch_size: 50
         cache.use_second_level_cache: false
-        dialect: org.hibernate.dialect.PostgreSQL95Dialect
 
 logging:
   pattern:
