@@ -64,6 +64,7 @@ public class FSMediaServiceImpl implements MediaService {
         throw new IllegalStateException("Not yet implemented");
     }
 
+    @Override
     public Optional<Bucket> getBucketMetadata(UUID bucketId) {
         return Optional.empty();
     }

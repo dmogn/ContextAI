@@ -6,16 +6,17 @@ import java.util.Base64;
 import java.util.UUID;
 
 public class FilePathStrategy {
-    public static String filePath(UUID id, int pathDepth) {
-        return filePath(id, pathDepth, ".bin");
-    }
 
-    public static String archivePath(UUID archiveId, int pathDepth) {
-        return filePath(archiveId, pathDepth, ".zip");
+    private static final String BINARY_MEDIA_EXTENSION = ".bin";
+
+    private static final String ARCHIVE_EXTENSION = ".zip";
+
+    public static String filePath(UUID id, int pathDepth) {
+        return filePath(id, pathDepth, BINARY_MEDIA_EXTENSION);
     }
 
     public static String archiveFilePath(UUID id, int pathDepth) {
-        return filePath(id, pathDepth, "");
+        return filePath(id, pathDepth, ARCHIVE_EXTENSION);
     }
 
     private static String filePath(UUID id, int pathDepth, String extension) {
@@ -24,7 +25,7 @@ public class FilePathStrategy {
             path.append(uuidToDirName(id, i));
             path.append(File.separator);
         }
-        path.append(uuidToBase64(id));
+        path.append(toHexString(id));
         path.append(extension);
         return path.toString();
     }
@@ -33,6 +34,10 @@ public class FilePathStrategy {
         if (level < 0 || level >= 16) {
             throw new IllegalArgumentException("level should be between 0 and 15");
         }
+        return toHexStringOnLevel(uuid, level+1);
+    }
+
+    private static String toHexStringOnLevel(UUID uuid, int level) {
         ByteBuffer bb = ByteBuffer.wrap(new byte[16]);
         bb.putLong(uuid.getMostSignificantBits());
         bb.putLong(uuid.getLeastSignificantBits());
@@ -40,16 +45,7 @@ public class FilePathStrategy {
         return Integer.toHexString(name);
     }
 
-    private static String uuidToBase64(UUID uuid) {
-        ByteBuffer bb = ByteBuffer.wrap(new byte[16]);
-        bb.putLong(uuid.getMostSignificantBits());
-        bb.putLong(uuid.getLeastSignificantBits());
-        return Base64.getEncoder().encodeToString(bb.array());
-    }
-
-    private static UUID uuidFromBase64(String str) {
-        byte[] bytes = Base64.getDecoder().decode(str);
-        ByteBuffer bb = ByteBuffer.wrap(bytes);
-        return new UUID(bb.getLong(), bb.getLong());
+    private static String toHexString(UUID uuid) {
+        return String.format("%016x%016x", uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
     }
 }

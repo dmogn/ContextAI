@@ -29,6 +29,6 @@ public class FSArchiveServiceImpl implements ArchiveService {
 
     @Override
     public Iterator<Bucket> bucketIterator(UUID archiveId) {
-        return null;
+        throw new IllegalStateException("Not yet implemented");
     }
 }
