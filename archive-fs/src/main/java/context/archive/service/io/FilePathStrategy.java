@@ -14,6 +14,10 @@ public class FilePathStrategy {
         return filePath(id, pathDepth, BINARY_MEDIA_EXTENSION);
     }
 
+    public static String entryName(UUID id) {
+        return toHexString(id);
+    }
+
     public static String archiveFilePath(UUID id, int pathDepth) {
         return filePath(id, pathDepth, ARCHIVE_EXTENSION);
     }

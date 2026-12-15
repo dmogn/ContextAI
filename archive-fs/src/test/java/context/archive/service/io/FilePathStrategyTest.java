@@ -83,6 +83,13 @@ class FilePathStrategyTest {
     }
 
     @Test
+    void entryNameIsDashlessLowercaseHexWithoutExtension() {
+        assertThat(FilePathStrategy.entryName(SAMPLE))
+                .isEqualTo(SAMPLE_HEX)
+                .matches("[0-9a-f]{32}");
+    }
+
+    @Test
     void filePathFileNameIsDashlessLowercaseHexOfUuid() {
         UUID uuid = UUID.fromString("01234567-89ab-cdef-fedc-ba9876543210");
 
