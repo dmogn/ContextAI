@@ -16,5 +16,7 @@ public class ConfigArchive {
 
     private String name;
 
+    private boolean mirroringEnabled;
+
     private List<Storage> storages = new ArrayList<>();
 }

@@ -12,7 +12,7 @@ public interface MediaService {
 
     Optional<Media> findById(UUID mediaId);
 
-    void saveContent(Media media, byte[] bytes);
+    void saveContent(UUID archiveId, Media media, byte[] bytes);
 
     void updateMetadata(Media media);
 

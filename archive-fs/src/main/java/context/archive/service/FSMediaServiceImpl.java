@@ -30,9 +30,9 @@ public class FSMediaServiceImpl implements MediaService {
     }
 
     @Override
-    public void saveContent(Media media, byte[] bytes) {
-        if (media == null || bytes == null) {
-            throw new IllegalArgumentException("Media and bytes cannot be null");
+    public void saveContent(UUID archiveId, Media media, byte[] bytes) {
+        if (archiveId == null || media == null || bytes == null) {
+            throw new IllegalArgumentException("Archive id, media and bytes cannot be null");
         }
 
         // Update media metadata in repository
