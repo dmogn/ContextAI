@@ -43,6 +43,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
@@ -121,6 +122,10 @@ class FSMediaServiceImplTest {
     @BeforeEach
     void setUp() {
         activeBucketManager.closeAll();
+        archiveConfig.setSizeLimitForInlineText(64 * 1024);
+        archiveConfig.setSizeLimitForSeparatedFile(256 * 1024);
+        archiveConfig.setSizeLimitForArchive(256 * 1024 * 1024);
+        archiveConfig.setCountLimitForArchive(16 * 1024);
         mediaLocationRepository.deleteAll();
         bucketLocationRepository.deleteAll();
         mediaRepository.deleteAll();
@@ -510,6 +515,109 @@ class FSMediaServiceImplTest {
     }
 
     @Test
+    void rotationRollbackKeepsPreviousBucketPhysicallyAndLogicallySealed() {
+        archiveConfig.setSizeLimitForArchive(CONTENT.length + 1L);
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        UUID firstBucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        Media invalid = Media.builder()
+                .type(MediaType.COMPLEX)
+                .originalSourceType("x".repeat(300))
+                .build();
+
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, invalid, OTHER_CONTENT))
+                .isInstanceOf(RuntimeException.class);
+
+        assertThat(bucketRepository.count()).isOne();
+        assertThat(bucketRepository.findById(firstBucketId)).get().satisfies(bucket -> {
+            assertThat(bucket.getState()).isEqualTo(BucketState.SEALED);
+            assertThat(bucket.getMediaCount()).isOne();
+            assertThat(bucket.getSize()).isEqualTo(CONTENT.length);
+            assertThat(bucket.getSealedAt()).isNotNull();
+        });
+        assertThat(bucketLocationRepository.findById(new LocationId(firstBucketId, "disk1")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+
+        Media next = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, next, OTHER_CONTENT);
+        UUID nextBucketId = mediaRepository.findById(next.getId()).orElseThrow().getBucketId();
+        assertThat(nextBucketId).isNotEqualTo(firstBucketId);
+        assertThat(bucketRepository.findById(firstBucketId)).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+        assertThat(service.getContent(first.getId())).isEqualTo(CONTENT);
+        assertThat(service.getContent(next.getId())).isEqualTo(OTHER_CONTENT);
+    }
+
+    @Test
+    void appendFailureDegradesOnlyFailedZipReplica() {
+        archiveConfig.getArchives().set(0, archive(true));
+        disk2.archiveFailure = ArchiveFailure.APPEND;
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+
+        UUID bucketId = mediaRepository.findById(media.getId()).orElseThrow().getBucketId();
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk1")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk2")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.MISSING);
+        assertThat(service.getContent(media.getId())).isEqualTo(CONTENT);
+    }
+
+    @Test
+    void flushFailureAndRollbackDoNotReviveDegradedReplica() {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        disk2.archiveFailure = ArchiveFailure.FLUSH;
+        Media invalid = Media.builder()
+                .type(MediaType.COMPLEX)
+                .originalSourceType("x".repeat(300))
+                .build();
+
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, invalid, OTHER_CONTENT))
+                .isInstanceOf(RuntimeException.class);
+
+        assertThat(bucketRepository.findById(bucketId)).get().satisfies(bucket -> {
+            assertThat(bucket.getState()).isEqualTo(BucketState.ACTIVE);
+            assertThat(bucket.getMediaCount()).isOne();
+            assertThat(bucket.getSize()).isEqualTo(CONTENT.length);
+        });
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk1")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk2")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.MISSING);
+
+        Media next = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, next, OTHER_CONTENT);
+        assertThat(bucketRepository.findById(bucketId)).get()
+                .extracting(BucketEntity::getMediaCount).isEqualTo(2L);
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk2")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.MISSING);
+        assertThat(service.getContent(first.getId())).isEqualTo(CONTENT);
+        assertThat(service.getContent(next.getId())).isEqualTo(OTHER_CONTENT);
+    }
+
+    @Test
+    void closeFailureMarksReplicaMissingAndReadsAvailableReplica() {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+        UUID bucketId = mediaRepository.findById(media.getId()).orElseThrow().getBucketId();
+        disk2.archiveFailure = ArchiveFailure.CLOSE;
+
+        assertThat(service.getContent(media.getId())).isEqualTo(CONTENT);
+
+        assertThat(bucketRepository.findById(bucketId)).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk1")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk2")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.MISSING);
+    }
+
+    @Test
     void databaseRollbackDoesNotAdvanceActiveZipCounts() {
         Media invalidBeforeCreate = Media.builder()
                 .type(MediaType.COMPLEX)
@@ -642,9 +750,16 @@ class FSMediaServiceImplTest {
         return disk == disk1 ? disk2 : disk1;
     }
 
+    private enum ArchiveFailure {
+        APPEND,
+        FLUSH,
+        CLOSE
+    }
+
     private static final class RecordingStorageService extends StorageService {
 
         private final AtomicInteger reads = new AtomicInteger();
+        private volatile ArchiveFailure archiveFailure;
 
         private RecordingStorageService(Storage storage) {
             super(storage, 2);
@@ -654,6 +769,46 @@ class FSMediaServiceImplTest {
         public byte[] read(String relativePath) {
             reads.incrementAndGet();
             return super.read(relativePath);
+        }
+
+        @Override
+        public OutputStream openArchiveOutputStream(UUID id) {
+            OutputStream output = super.openArchiveOutputStream(id);
+            return new FilterOutputStream(output) {
+                @Override
+                public void write(int value) throws IOException {
+                    failAppend();
+                    out.write(value);
+                }
+
+                @Override
+                public void write(byte[] bytes, int offset, int length) throws IOException {
+                    failAppend();
+                    out.write(bytes, offset, length);
+                }
+
+                @Override
+                public void flush() throws IOException {
+                    if (archiveFailure == ArchiveFailure.FLUSH) {
+                        throw new IOException("Injected ZIP flush failure");
+                    }
+                    out.flush();
+                }
+
+                @Override
+                public void close() throws IOException {
+                    out.close();
+                    if (archiveFailure == ArchiveFailure.CLOSE) {
+                        throw new IOException("Injected ZIP close failure");
+                    }
+                }
+
+                private void failAppend() throws IOException {
+                    if (archiveFailure == ArchiveFailure.APPEND) {
+                        throw new IOException("Injected ZIP append failure");
+                    }
+                }
+            };
         }
     }
 

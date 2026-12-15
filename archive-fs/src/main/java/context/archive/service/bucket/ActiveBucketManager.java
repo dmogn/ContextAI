@@ -38,15 +38,18 @@ public class ActiveBucketManager {
     public BucketEntity append(UUID archiveId, MediaEntity media, byte[] bytes) {
         ActiveBucket active = activeForArchive(archiveId);
         boolean created = false;
-        if (active != null && (exceedsLimits(active.getBucket(), bytes) || !active.hasCapacity(bytes.length))) {
-            closeBucket(active.getBucket().getId());
-            active = null;
+        if (active != null) {
+            registerRollback(active, false);
+            if (exceedsLimits(active.getBucket(), bytes) || !active.hasCapacity(bytes.length)) {
+                closeBucket(active.getBucket().getId());
+                active = null;
+            }
         }
         if (active == null) {
             active = create(archiveId, bytes.length);
             created = true;
+            registerRollback(active, true);
         }
-        registerRollback(active, created);
         try {
             active.append(media, bytes);
             save(active);
@@ -178,17 +181,31 @@ public class ActiveBucketManager {
                     activeIdByArchive.remove(bucket.getArchiveId(), bucket.getId());
                     try {
                         active.close();
-                    } catch (RuntimeException ignored) {
+                    } catch (RuntimeException e) {
+                        throw new IllegalStateException("Cannot close rolled-back bucket " + bucket.getId()
+                                + "; its orphan ZIP requires recovery", e);
                     }
-                } else if (!activeById.containsKey(bucket.getId())) {
-                    bucket.setState(BucketState.SEALED);
-                    bucket.setSealedAt(LocalDateTime.now());
-                    TransactionTemplate transaction = new TransactionTemplate(transactionManager);
-                    transaction.setPropagationBehavior(TransactionTemplate.PROPAGATION_REQUIRES_NEW);
-                    transaction.executeWithoutResult(ignored -> save(active));
+                } else {
+                    if (!activeById.containsKey(bucket.getId())) {
+                        bucket.setState(BucketState.SEALED);
+                        bucket.setSealedAt(LocalDateTime.now());
+                    }
+                    reconcileAfterRollback(active);
                 }
             }
         });
+    }
+
+    private void reconcileAfterRollback(ActiveBucket active) {
+        UUID bucketId = active.getBucket().getId();
+        try {
+            TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+            transaction.setPropagationBehavior(TransactionTemplate.PROPAGATION_REQUIRES_NEW);
+            transaction.executeWithoutResult(ignored -> save(active));
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("Cannot reconcile bucket " + bucketId
+                    + " after rollback; physical and database states may differ", e);
+        }
     }
 
     private ConfigArchive archive(UUID archiveId) {
