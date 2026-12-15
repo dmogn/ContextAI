@@ -34,6 +34,17 @@ public class ActiveBucketManager {
     private final PlatformTransactionManager transactionManager;
     private final ConcurrentMap<UUID, ActiveBucket> activeById = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, UUID> activeIdByArchive = new ConcurrentHashMap<>();
+    private final ThreadLocal<IllegalStateException> completionFailure = new ThreadLocal<>();
+
+    public void clearCompletionFailure() {
+        completionFailure.remove();
+    }
+
+    public IllegalStateException pollCompletionFailure() {
+        IllegalStateException failure = completionFailure.get();
+        completionFailure.remove();
+        return failure;
+    }
 
     public BucketEntity append(UUID archiveId, MediaEntity media, byte[] bytes) {
         ActiveBucket active = activeForArchive(archiveId);
@@ -175,25 +186,38 @@ public class ActiveBucketManager {
                 if (status != STATUS_ROLLED_BACK) {
                     return;
                 }
-                active.restore(mediaCount, size, lastWriteAt, state, sealedAt);
-                if (created) {
-                    activeById.remove(bucket.getId(), active);
-                    activeIdByArchive.remove(bucket.getArchiveId(), bucket.getId());
-                    try {
-                        active.close();
-                    } catch (RuntimeException e) {
-                        throw new IllegalStateException("Cannot close rolled-back bucket " + bucket.getId()
-                                + "; its orphan ZIP requires recovery", e);
+                try {
+                    active.restore(mediaCount, size, lastWriteAt, state, sealedAt);
+                    if (created) {
+                        activeById.remove(bucket.getId(), active);
+                        activeIdByArchive.remove(bucket.getArchiveId(), bucket.getId());
+                        try {
+                            active.close();
+                        } catch (RuntimeException e) {
+                            throw new IllegalStateException("Cannot close rolled-back bucket " + bucket.getId()
+                                    + "; its orphan ZIP requires recovery", e);
+                        }
+                    } else {
+                        if (!activeById.containsKey(bucket.getId())) {
+                            bucket.setState(BucketState.SEALED);
+                            bucket.setSealedAt(LocalDateTime.now());
+                        }
+                        reconcileAfterRollback(active);
                     }
-                } else {
-                    if (!activeById.containsKey(bucket.getId())) {
-                        bucket.setState(BucketState.SEALED);
-                        bucket.setSealedAt(LocalDateTime.now());
-                    }
-                    reconcileAfterRollback(active);
+                } catch (IllegalStateException e) {
+                    captureCompletionFailure(e);
                 }
             }
         });
+    }
+
+    private void captureCompletionFailure(IllegalStateException failure) {
+        IllegalStateException first = completionFailure.get();
+        if (first == null) {
+            completionFailure.set(failure);
+        } else if (first != failure) {
+            first.addSuppressed(failure);
+        }
     }
 
     private void reconcileAfterRollback(ActiveBucket active) {

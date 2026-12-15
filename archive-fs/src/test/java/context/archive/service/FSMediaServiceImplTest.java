@@ -40,6 +40,7 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -74,6 +75,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
 
@@ -104,7 +106,7 @@ class FSMediaServiceImplTest {
     private MediaRepository mediaRepository;
     @Autowired
     private MediaLocationRepository mediaLocationRepository;
-    @Autowired
+    @MockitoSpyBean
     private BucketRepository bucketRepository;
     @Autowired
     private BucketLocationRepository bucketLocationRepository;
@@ -615,6 +617,59 @@ class FSMediaServiceImplTest {
                 .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
         assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk2")))
                 .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.MISSING);
+    }
+
+    @Test
+    void reconciliationFailureReachesSaveContentWithoutLeakingAcrossCallsOrThreads() throws Exception {
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        AtomicInteger saves = new AtomicInteger();
+        doAnswer(invocation -> {
+            BucketEntity bucket = invocation.getArgument(0);
+            if (bucket.getId().equals(bucketId) && saves.incrementAndGet() == 2) {
+                throw new IllegalStateException("Injected reconciliation failure");
+            }
+            return invocation.getArgument(0);
+        }).when(bucketRepository).save(org.mockito.ArgumentMatchers.any(BucketEntity.class));
+        Media invalid = Media.builder()
+                .type(MediaType.COMPLEX)
+                .originalSourceType("x".repeat(300))
+                .build();
+
+        assertThatIllegalStateException()
+                .isThrownBy(() -> service.saveContent(ARCHIVE_ID, invalid, OTHER_CONTENT))
+                .withMessage("Cannot reconcile bucket " + bucketId
+                        + " after rollback; physical and database states may differ");
+
+        Media successfulAfterFailure = Media.builder().type(MediaType.COMPLEX).build();
+        assertThatCode(() -> service.saveContent(ARCHIVE_ID, successfulAfterFailure, OTHER_CONTENT))
+                .doesNotThrowAnyException();
+        Media ordinaryRollback = Media.builder()
+                .type(MediaType.COMPLEX)
+                .originalSourceType("x".repeat(300))
+                .build();
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, ordinaryRollback, CONTENT))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageNotContaining("Cannot reconcile bucket");
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> otherThread = executor.submit(() -> {
+                Media otherSuccess = Media.builder().type(MediaType.COMPLEX).build();
+                service.saveContent(ARCHIVE_ID, otherSuccess, CONTENT);
+                Media otherRollback = Media.builder()
+                        .type(MediaType.COMPLEX)
+                        .originalSourceType("x".repeat(300))
+                        .build();
+                assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, otherRollback, OTHER_CONTENT))
+                        .isInstanceOf(RuntimeException.class)
+                        .hasMessageNotContaining("Cannot reconcile bucket");
+            });
+            assertThatCode(() -> otherThread.get(30, SECONDS)).doesNotThrowAnyException();
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

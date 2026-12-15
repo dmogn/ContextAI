@@ -141,7 +141,19 @@ public class FSMediaServiceImpl implements MediaService {
         return archiveLockManager.withArchiveLock(archiveId, () -> {
             TransactionTemplate transaction = new TransactionTemplate(transactionManager);
             transaction.setPropagationBehavior(PROPAGATION_REQUIRES_NEW);
-            return transaction.execute(status -> action.get());
+            activeBucketManager.clearCompletionFailure();
+            try {
+                return transaction.execute(status -> action.get());
+            } catch (RuntimeException | Error original) {
+                IllegalStateException failure = activeBucketManager.pollCompletionFailure();
+                if (failure != null) {
+                    failure.addSuppressed(original);
+                    throw failure;
+                }
+                throw original;
+            } finally {
+                activeBucketManager.clearCompletionFailure();
+            }
         });
     }
 
