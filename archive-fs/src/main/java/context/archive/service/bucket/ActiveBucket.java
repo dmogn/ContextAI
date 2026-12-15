@@ -14,6 +14,7 @@ import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -25,14 +26,16 @@ import java.util.UUID;
 final class ActiveBucket {
 
     private final BucketEntity bucket;
+    private final Clock clock;
     private final LocalDateTime createdAt;
     private final Map<String, ZipArchiveOutputStream> streams = new LinkedHashMap<>();
     private final Map<String, StorageService> storages = new LinkedHashMap<>();
     private final Map<String, BucketLocationEntity> locations = new LinkedHashMap<>();
     private LocalDateTime lastWriteAt;
 
-    ActiveBucket(BucketEntity bucket, List<StorageService> selectedStorages, int pathDepth) {
+    ActiveBucket(BucketEntity bucket, List<StorageService> selectedStorages, int pathDepth, Clock clock) {
         this.bucket = bucket;
+        this.clock = clock;
         this.createdAt = bucket.getCreatedAt();
         this.lastWriteAt = bucket.getLastWriteAt();
         List<IOException> failures = new ArrayList<>();
@@ -77,7 +80,7 @@ final class ActiveBucket {
         }
         bucket.setMediaCount(bucket.getMediaCount() + 1);
         bucket.setSize(bucket.getSize() + bytes.length);
-        lastWriteAt = LocalDateTime.now();
+        lastWriteAt = LocalDateTime.now(clock);
         bucket.setLastWriteAt(lastWriteAt);
     }
 
@@ -109,13 +112,13 @@ final class ActiveBucket {
             } catch (IOException | RuntimeException e) {
                 failures.add(asIOException(e));
                 locations.get(storageName).setState(LocationState.MISSING);
-                locations.get(storageName).setLastCheckedAt(LocalDateTime.now());
+                locations.get(storageName).setLastCheckedAt(LocalDateTime.now(clock));
             }
         }
         streams.clear();
         storages.clear();
         bucket.setState(BucketState.SEALED);
-        bucket.setSealedAt(LocalDateTime.now());
+        bucket.setSealedAt(LocalDateTime.now(clock));
         if (!failures.isEmpty() && locations.values().stream().noneMatch(this::isAvailable)) {
             throw failure("Cannot close any ZIP replica for bucket " + bucket.getId(), failures);
         }
@@ -159,20 +162,20 @@ final class ActiveBucket {
         }
         BucketLocationEntity location = locations.get(storageName);
         location.setState(LocationState.MISSING);
-        location.setLastCheckedAt(LocalDateTime.now());
+        location.setLastCheckedAt(LocalDateTime.now(clock));
     }
 
     private boolean isAvailable(BucketLocationEntity location) {
         return location.getState() == LocationState.AVAILABLE;
     }
 
-    private static BucketLocationEntity location(BucketEntity bucket, String storageName, int pathDepth) {
+    private BucketLocationEntity location(BucketEntity bucket, String storageName, int pathDepth) {
         BucketLocationEntity location = new BucketLocationEntity();
         location.setId(new LocationId(bucket.getId(), storageName));
         location.setArchiveId(bucket.getArchiveId());
         location.setFilePath(FilePathStrategy.archiveFilePath(bucket.getId(), pathDepth));
         location.setState(LocationState.MISSING);
-        location.setLastCheckedAt(LocalDateTime.now());
+        location.setLastCheckedAt(LocalDateTime.now(clock));
         return location;
     }
 

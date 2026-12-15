@@ -14,5 +14,7 @@ public interface BucketRepository extends JpaRepository<BucketEntity, UUID> {
 
     Optional<BucketEntity> findFirstByArchiveIdAndState(UUID archiveId, BucketState state);
 
+    List<BucketEntity> findByState(BucketState state);
+
     List<BucketEntity> findByArchiveIdOrderById(UUID archiveId);
 }

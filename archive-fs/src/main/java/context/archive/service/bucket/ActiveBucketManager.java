@@ -7,15 +7,18 @@ import context.archive.model.BucketState;
 import context.archive.model.MediaEntity;
 import context.archive.repository.BucketLocationRepository;
 import context.archive.repository.BucketRepository;
+import context.archive.service.ArchiveLockManager;
 import context.archive.service.io.StorageRegistry;
 import context.archive.service.io.StorageService;
-import lombok.RequiredArgsConstructor;
+import jakarta.annotation.PreDestroy;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,7 +27,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 @Component
-@RequiredArgsConstructor
 public class ActiveBucketManager {
 
     private final ArchiveConfig archiveConfig;
@@ -32,9 +34,26 @@ public class ActiveBucketManager {
     private final BucketLocationRepository bucketLocationRepository;
     private final StorageRegistry storageRegistry;
     private final PlatformTransactionManager transactionManager;
+    private final ArchiveLockManager archiveLockManager;
+    private final Clock clock;
+    private final TransactionTemplate transactionTemplate;
     private final ConcurrentMap<UUID, ActiveBucket> activeById = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, UUID> activeIdByArchive = new ConcurrentHashMap<>();
     private final ThreadLocal<IllegalStateException> completionFailure = new ThreadLocal<>();
+
+    public ActiveBucketManager(ArchiveConfig archiveConfig, BucketRepository bucketRepository,
+                               BucketLocationRepository bucketLocationRepository, StorageRegistry storageRegistry,
+                               PlatformTransactionManager transactionManager, ArchiveLockManager archiveLockManager,
+                               Clock clock) {
+        this.archiveConfig = archiveConfig;
+        this.bucketRepository = bucketRepository;
+        this.bucketLocationRepository = bucketLocationRepository;
+        this.storageRegistry = storageRegistry;
+        this.transactionManager = transactionManager;
+        this.archiveLockManager = archiveLockManager;
+        this.clock = clock;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+    }
 
     public void clearCompletionFailure() {
         completionFailure.remove();
@@ -78,6 +97,13 @@ public class ActiveBucketManager {
         if (bucketId == null) {
             return;
         }
+        ActiveBucket active = activeById.get(bucketId);
+        if (active != null) {
+            closeWithConsistency(active.getBucket().getArchiveId(), () -> closeBucketInternal(bucketId));
+        }
+    }
+
+    private void closeBucketInternal(UUID bucketId) {
         ActiveBucket active = activeById.remove(bucketId);
         if (active == null) {
             return;
@@ -90,6 +116,36 @@ public class ActiveBucketManager {
         }
     }
 
+    @Scheduled(fixedDelayString = "${context.archive.fs.bucket-close-check-interval:1s}")
+    public void closeExpired() {
+        for (ActiveBucket candidate : new ArrayList<>(activeById.values())) {
+            UUID bucketId = candidate.getBucket().getId();
+            closeWithConsistency(candidate.getBucket().getArchiveId(), () -> {
+                ActiveBucket active = activeById.get(bucketId);
+                if (active != null && expired(active, LocalDateTime.now(clock))) {
+                    closeBucketInternal(bucketId);
+                }
+            });
+        }
+    }
+
+    private boolean expired(ActiveBucket active, LocalDateTime now) {
+        LocalDateTime idleDeadline = active.getLastWriteAt().plus(archiveConfig.getBucketIdleTimeout());
+        LocalDateTime lifetimeDeadline = active.getCreatedAt().plus(archiveConfig.getBucketMaxLifetime());
+        return !now.isBefore(idleDeadline) || !now.isBefore(lifetimeDeadline);
+    }
+
+    private void closeWithConsistency(UUID archiveId, Runnable action) {
+        archiveLockManager.withArchiveLock(archiveId, () -> {
+            transactionTemplate.executeWithoutResult(ignored -> action.run());
+            return null;
+        });
+    }
+
+    public boolean hasOpenStreams(UUID bucketId) {
+        return activeById.containsKey(bucketId);
+    }
+
     public void closeForArchive(UUID archiveId) {
         UUID bucketId = activeIdByArchive.get(archiveId);
         if (bucketId != null) {
@@ -97,6 +153,7 @@ public class ActiveBucketManager {
         }
     }
 
+    @PreDestroy
     public void closeAll() {
         RuntimeException failure = null;
         for (UUID bucketId : new ArrayList<>(activeById.keySet())) {
@@ -129,10 +186,10 @@ public class ActiveBucketManager {
         bucket.setState(BucketState.ACTIVE);
         bucket.setMediaCount(0L);
         bucket.setSize(0L);
-        bucket.setCreatedAt(LocalDateTime.now());
+        bucket.setCreatedAt(LocalDateTime.now(clock));
         bucket.setLastWriteAt(bucket.getCreatedAt());
         List<StorageService> storages = storageRegistry.selectWriteStorages(archiveId, replicas, bytes);
-        ActiveBucket active = new ActiveBucket(bucket, storages, archiveConfig.getPathDepth());
+        ActiveBucket active = new ActiveBucket(bucket, storages, archiveConfig.getPathDepth(), clock);
         activeById.put(bucket.getId(), active);
         activeIdByArchive.put(archiveId, bucket.getId());
         return active;
@@ -200,7 +257,7 @@ public class ActiveBucketManager {
                     } else {
                         if (!activeById.containsKey(bucket.getId())) {
                             bucket.setState(BucketState.SEALED);
-                            bucket.setSealedAt(LocalDateTime.now());
+                            bucket.setSealedAt(LocalDateTime.now(clock));
                         }
                         reconcileAfterRollback(active);
                     }

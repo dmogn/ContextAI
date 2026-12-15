@@ -13,6 +13,7 @@ import context.archive.model.Storage;
 import context.archive.repository.BucketLocationRepository;
 import context.archive.repository.BucketRepository;
 import context.archive.repository.MediaRepository;
+import context.archive.service.ArchiveLockManager;
 import context.archive.service.io.StorageRegistry;
 import context.archive.service.io.StorageService;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +22,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.boot.persistence.autoconfigure.EntityScan;
@@ -33,6 +36,11 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
 
@@ -49,7 +57,8 @@ import static org.mockito.Mockito.when;
         "spring.datasource.url=jdbc:h2:mem:active_bucket;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
 })
 @ContextConfiguration(classes = ActiveBucketManagerTest.JpaTestConfiguration.class)
-@Import({ArchiveConfig.class, ActiveBucketManager.class})
+@Import({ArchiveConfig.class, ArchiveLockManager.class, ActiveBucketManager.class,
+        ActiveBucketManagerTest.ClockConfiguration.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class ActiveBucketManagerTest {
 
@@ -70,6 +79,9 @@ class ActiveBucketManagerTest {
     @Autowired
     private ActiveBucketManager manager;
 
+    @Autowired
+    private MutableClock clock;
+
     @MockitoBean
     private StorageRegistry storageRegistry;
 
@@ -86,6 +98,8 @@ class ActiveBucketManagerTest {
         archive.setId(ARCHIVE_ID);
         archive.setName("main");
         archiveConfig.getArchives().add(archive);
+        archiveConfig.setBucketIdleTimeout(Duration.ofSeconds(60));
+        archiveConfig.setBucketMaxLifetime(Duration.ofMinutes(15));
         disk1 = new StorageService(new Storage("disk1", root.resolve("disk1").toString(), 750L), 2);
         disk2 = new StorageService(new Storage("disk2", root.resolve("disk2").toString(), 10_000L), 2);
     }
@@ -150,12 +164,102 @@ class ActiveBucketManagerTest {
                 .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
     }
 
+    @Test
+    void closesBucketAfterIdleAndMaximumLifetime() {
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenReturn(List.of(disk2));
+        byte[] content = "timeout-content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        BucketEntity idleBucket = manager.append(ARCHIVE_ID, media(content), content);
+        clock.advanceBy(archiveConfig.getBucketIdleTimeout().plusSeconds(1));
+        manager.closeExpired();
+
+        assertThat(bucketRepository.findById(idleBucket.getId())).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+
+        BucketEntity lifetimeBucket = manager.append(ARCHIVE_ID, media(content), content);
+        clock.advanceBy(archiveConfig.getBucketMaxLifetime().plusSeconds(1));
+        manager.closeExpired();
+
+        assertThat(bucketRepository.findById(lifetimeBucket.getId())).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+    }
+
+    @Test
+    void closesAtExactIdleBoundaryButNotBeforeIt() {
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenReturn(List.of(disk2));
+        byte[] content = "idle-boundary".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media(content), content);
+
+        clock.advanceBy(archiveConfig.getBucketIdleTimeout().minusNanos(1));
+        manager.closeExpired();
+        assertThat(bucket.getState()).isEqualTo(BucketState.ACTIVE);
+
+        clock.advanceBy(Duration.ofNanos(1));
+        manager.closeExpired();
+        assertThat(bucket.getState()).isEqualTo(BucketState.SEALED);
+    }
+
+    @Test
+    void maximumLifetimeClosesBucketEvenAfterRecentWrite() {
+        archiveConfig.setBucketIdleTimeout(Duration.ofHours(1));
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenReturn(List.of(disk2));
+        byte[] content = "lifetime-content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media(content), content);
+
+        clock.advanceBy(Duration.ofMinutes(10));
+        assertThat(manager.append(ARCHIVE_ID, media(content), content).getId()).isEqualTo(bucket.getId());
+        clock.advanceBy(Duration.ofMinutes(5));
+        manager.closeExpired();
+
+        assertThat(bucket.getState()).isEqualTo(BucketState.SEALED);
+        assertThat(bucket.getLastWriteAt()).isBefore(bucket.getSealedAt());
+    }
+
     private static MediaEntity media(byte[] bytes) {
         MediaEntity media = new MediaEntity();
         media.setId(UUID.randomUUID());
         media.setArchiveId(ARCHIVE_ID);
         media.setLength((long) bytes.length);
         return media;
+    }
+
+    @TestConfiguration
+    static class ClockConfiguration {
+
+        @Bean
+        MutableClock clock() {
+            return new MutableClock();
+        }
+    }
+
+    static final class MutableClock extends Clock {
+
+        private Instant instant = Instant.parse("2026-01-01T00:00:00Z");
+
+        void advanceBy(Duration duration) {
+            instant = instant.plus(duration);
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            if (!ZoneOffset.UTC.equals(zone)) {
+                throw new IllegalArgumentException("UTC only");
+            }
+            return this;
+        }
     }
 
     @SpringBootConfiguration

@@ -1,0 +1,292 @@
+package context.archive.service.bucket;
+
+import context.archive.config.ArchiveConfig;
+import context.archive.model.BucketEntity;
+import context.archive.model.BucketLocationEntity;
+import context.archive.model.BucketState;
+import context.archive.model.LocationId;
+import context.archive.model.LocationState;
+import context.archive.model.MediaEntity;
+import context.archive.repository.BucketLocationRepository;
+import context.archive.repository.BucketRepository;
+import context.archive.repository.MediaRepository;
+import context.archive.service.io.Checksums;
+import context.archive.service.io.FilePathStrategy;
+import context.archive.service.io.StorageRegistry;
+import context.archive.service.io.StorageService;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
+import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.stereotype.Component;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+@Component
+@RequiredArgsConstructor
+@Slf4j
+public class ZipRecoveryService {
+
+    private final ArchiveConfig archiveConfig;
+    private final BucketRepository bucketRepository;
+    private final BucketLocationRepository bucketLocationRepository;
+    private final MediaRepository mediaRepository;
+    private final StorageRegistry storageRegistry;
+    private final ActiveBucketManager activeBucketManager;
+    private final Clock clock;
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void recoverActiveBuckets() {
+        for (BucketEntity bucket : bucketRepository.findByState(BucketState.ACTIVE)) {
+            if (!activeBucketManager.hasOpenStreams(bucket.getId())) {
+                recoverBucket(bucket);
+            }
+        }
+    }
+
+    Path recover(Path archive) {
+        Path target = archive.toAbsolutePath().normalize();
+        Path temporary = null;
+        try {
+            temporary = Files.createTempFile(target.getParent(), target.getFileName() + ".recovery-", ".tmp");
+            boolean sawLocalHeader = false;
+            try (InputStream file = Files.newInputStream(target);
+                 ZipArchiveInputStream input = new ZipArchiveInputStream(file);
+                 OutputStream temporaryFile = Files.newOutputStream(temporary);
+                 ZipArchiveOutputStream output = new ZipArchiveOutputStream(temporaryFile)) {
+                while (true) {
+                    ZipArchiveEntry entry;
+                    try {
+                        entry = input.getNextEntry();
+                    } catch (IOException e) {
+                        if (!sawLocalHeader) {
+                            throw e;
+                        }
+                        break;
+                    }
+                    if (entry == null) {
+                        break;
+                    }
+                    sawLocalHeader = true;
+                    ByteArrayOutputStream content = new ByteArrayOutputStream();
+                    try {
+                        input.transferTo(content);
+                    } catch (IOException e) {
+                        break;
+                    }
+                    output.putArchiveEntry(new ZipArchiveEntry(entry));
+                    content.writeTo(output);
+                    output.closeArchiveEntry();
+                }
+            }
+            moveAtomically(temporary, target);
+            return archive;
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot recover ZIP " + target, e);
+        } finally {
+            deleteTemporary(temporary);
+        }
+    }
+
+    private void recoverBucket(BucketEntity bucket) {
+        UUID bucketId = bucket.getId();
+        Map<String, MediaEntity> expectedMedia = mediaRepository.findByBucketIdOrderById(bucketId).stream()
+                .collect(Collectors.toMap(media -> FilePathStrategy.entryName(media.getId()), Function.identity()));
+        List<BucketLocationEntity> locations = bucketLocationRepository.findByIdObjectIdOrderByIdStorageNameAsc(bucketId);
+        Map<LocationId, RecoveredReplica> replicas = new LinkedHashMap<>();
+        List<RuntimeException> failures = new ArrayList<>();
+        RecoveredReplica source = null;
+
+        for (BucketLocationEntity location : locations) {
+            if (location.getState() == LocationState.MISSING) {
+                continue;
+            }
+            RecoveredReplica replica = new RecoveredReplica(location);
+            replicas.put(location.getId(), replica);
+            try {
+                StorageService storage = storageRegistry.storage(bucket.getArchiveId(), storageName(location));
+                replica.path = storage.file(location.getFilePath()).toPath();
+                recover(replica.path);
+                replica.recovered = true;
+                validate(replica.path, expectedMedia);
+                replica.valid = true;
+                if (source == null) {
+                    source = replica;
+                }
+            } catch (RuntimeException | IOException e) {
+                failures.add(asRuntimeException(e));
+            }
+        }
+
+        if (source == null) {
+            LocalDateTime checkedAt = LocalDateTime.now(clock);
+            for (RecoveredReplica replica : replicas.values()) {
+                replica.location.setState(LocationState.CORRUPT);
+                replica.location.setLastCheckedAt(checkedAt);
+            }
+            bucketLocationRepository.saveAll(replicas.values().stream().map(replica -> replica.location).toList());
+            String storages = locations.stream().map(this::storageName).collect(Collectors.joining(", "));
+            IllegalStateException failure = new IllegalStateException(
+                    "Cannot recover any valid replica for bucket " + bucketId + "; storages: " + storages);
+            failures.forEach(failure::addSuppressed);
+            throw failure;
+        }
+
+        LocalDateTime checkedAt = LocalDateTime.now(clock);
+        for (RecoveredReplica replica : replicas.values()) {
+            if (replica.valid) {
+                replica.location.setState(LocationState.AVAILABLE);
+                replica.location.setLastCheckedAt(checkedAt);
+            }
+        }
+        for (BucketLocationEntity location : locations) {
+            RecoveredReplica replica = replicas.get(location.getId());
+            if (replica != null && replica.valid) {
+                continue;
+            }
+            try {
+                StorageService targetStorage = storageRegistry.storage(bucket.getArchiveId(), storageName(location));
+                Path target = targetStorage.file(location.getFilePath()).toPath();
+                if (replica != null && replica.recovered) {
+                    rewriteValidArchives(target, List.of(source.path, target));
+                } else {
+                    rewriteValidArchives(target, List.of(source.path));
+                }
+                location.setState(LocationState.AVAILABLE);
+            } catch (RuntimeException e) {
+                location.setState(LocationState.CORRUPT);
+                log.warn("Cannot repair bucket {} replica on storage {}", bucketId, storageName(location), e);
+            }
+            location.setLastCheckedAt(checkedAt);
+        }
+        bucketLocationRepository.saveAll(locations);
+        bucket.setState(BucketState.SEALED);
+        bucket.setSealedAt(checkedAt);
+        bucketRepository.save(bucket);
+    }
+
+    private void validate(Path archive, Map<String, MediaEntity> expectedMedia) throws IOException {
+        Set<String> found = new HashSet<>();
+        try (InputStream file = Files.newInputStream(archive);
+             ZipArchiveInputStream input = new ZipArchiveInputStream(file)) {
+            ZipArchiveEntry entry;
+            while ((entry = input.getNextEntry()) != null) {
+                MediaEntity media = expectedMedia.get(entry.getName());
+                if (media == null) {
+                    input.transferTo(OutputStream.nullOutputStream());
+                    continue;
+                }
+                byte[] content = input.readAllBytes();
+                if (archiveConfig.isVerifyChecksum() && !Checksums.matches(content, media.getChecksum())) {
+                    throw new IOException("Checksum mismatch for media " + media.getId() + " in " + archive);
+                }
+                found.add(entry.getName());
+            }
+        }
+        if (!found.equals(expectedMedia.keySet())) {
+            Set<String> missing = new HashSet<>(expectedMedia.keySet());
+            missing.removeAll(found);
+            throw new IOException("ZIP " + archive + " is missing media entries " + missing);
+        }
+    }
+
+    private void rewriteValidArchives(Path target, List<Path> sources) {
+        Path normalizedTarget = target.toAbsolutePath().normalize();
+        Path temporary = null;
+        try {
+            Files.createDirectories(normalizedTarget.getParent());
+            temporary = Files.createTempFile(normalizedTarget.getParent(),
+                    normalizedTarget.getFileName() + ".recovery-", ".tmp");
+            try (OutputStream file = Files.newOutputStream(temporary);
+                 ZipArchiveOutputStream output = new ZipArchiveOutputStream(file)) {
+                Set<String> names = new HashSet<>();
+                for (Path source : sources) {
+                    appendEntries(source, output, names);
+                }
+            }
+            moveAtomically(temporary, normalizedTarget);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot rebuild ZIP " + normalizedTarget, e);
+        } finally {
+            deleteTemporary(temporary);
+        }
+    }
+
+    private void appendEntries(Path source, ZipArchiveOutputStream output, Set<String> names) throws IOException {
+        try (InputStream file = Files.newInputStream(source);
+             ZipArchiveInputStream input = new ZipArchiveInputStream(file)) {
+            ZipArchiveEntry entry;
+            while ((entry = input.getNextEntry()) != null) {
+                if (!names.add(entry.getName())) {
+                    input.transferTo(OutputStream.nullOutputStream());
+                    continue;
+                }
+                output.putArchiveEntry(new ZipArchiveEntry(entry));
+                input.transferTo(output);
+                output.closeArchiveEntry();
+            }
+        }
+    }
+
+    private String storageName(BucketLocationEntity location) {
+        return location.getId().getStorageName();
+    }
+
+    private static RuntimeException asRuntimeException(Exception failure) {
+        return failure instanceof RuntimeException runtimeException
+                ? runtimeException : new UncheckedIOException((IOException) failure);
+    }
+
+    private static void moveAtomically(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static void deleteTemporary(Path temporary) {
+        if (temporary == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(temporary);
+        } catch (IOException e) {
+            log.warn("Cannot delete recovery temporary file {}", temporary, e);
+        }
+    }
+
+    private static final class RecoveredReplica {
+
+        private final BucketLocationEntity location;
+        private Path path;
+        private boolean recovered;
+        private boolean valid;
+
+        private RecoveredReplica(BucketLocationEntity location) {
+            this.location = location;
+        }
+    }
+}

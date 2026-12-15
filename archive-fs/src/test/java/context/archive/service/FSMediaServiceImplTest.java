@@ -2,6 +2,7 @@ package context.archive.service;
 
 import context.archive.compress.in.InputNaturalOrderIterator;
 import context.archive.config.ArchiveConfig;
+import context.archive.config.ArchiveFsLifecycleConfiguration;
 import context.archive.config.ConfigArchive;
 import context.archive.model.Bucket;
 import context.archive.model.BucketEntity;
@@ -87,8 +88,8 @@ import static org.mockito.Mockito.when;
         "spring.datasource.url=jdbc:h2:mem:archive_media;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
 })
 @ContextConfiguration(classes = FSMediaServiceImplTest.JpaTestConfiguration.class)
-@Import({ArchiveConfig.class, MediaMapper.class, ArchiveLockManager.class, ReplicaManager.class,
-        ActiveBucketManager.class, FSMediaServiceImpl.class})
+@Import({ArchiveConfig.class, ArchiveFsLifecycleConfiguration.class, MediaMapper.class, ArchiveLockManager.class,
+        ReplicaManager.class, ActiveBucketManager.class, FSMediaServiceImpl.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class FSMediaServiceImplTest {
 
