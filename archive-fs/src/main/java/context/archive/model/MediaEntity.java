@@ -1,6 +1,11 @@
 package context.archive.model;
 
-import jakarta.persistence.*;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -12,49 +17,52 @@ import java.util.UUID;
 @Getter
 @Setter
 @Entity
+@Table(name = "media")
 public class MediaEntity implements Serializable {
 
     @Serial
     private static final long serialVersionUID = 1L;
 
     @Id
-    //@UuidGenerator(style = UuidGenerator.Style.TIME)
-    //@GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
 
-    @Column(name = "type")
+    @Column(name = "archive_id", nullable = false)
+    private UUID archiveId;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
     private MediaType type;
 
-    @Column(name = "length")
+    @Column(nullable = false)
     private Long length;
 
-    @Column(name = "checksum")
+    @Column(nullable = false, length = 64)
     private String checksum;
 
     @Column(name = "original_source_type")
     private String originalSourceType;
 
-    @Column(name = "original_source_path")
+    @Column(name = "original_source_path", columnDefinition = "TEXT")
     private String originalSourcePath;
 
     @Column(name = "original_id")
     private String originalId;
 
-    @Column(name = "body_text")
+    @Column(name = "body_text", columnDefinition = "TEXT")
     private String bodyText;
 
-    @Column(name = "archived")
-    private Boolean archived;
+    @Enumerated(EnumType.STRING)
+    @Column(name = "storage_mode", nullable = false, length = 16)
+    private StorageMode storageMode;
 
-    @Column(name = "archived")
-    private Long archiveId;
+    @Column(name = "bucket_id")
+    private UUID bucketId;
 
-    @Column(name = "compressed")
-    private Boolean compressed;
+    @Column(name = "created_at", nullable = false)
+    private LocalDateTime createdAt;
 
-    @Column(name = "file_path")
-    private String filePath;
+    @Column(name = "search_text", columnDefinition = "TEXT")
+    private String searchText;
 
-    @Column(name = "create_datetime", nullable = false)
-    private LocalDateTime createDatetime;
+    private byte[] embedding;
 }
