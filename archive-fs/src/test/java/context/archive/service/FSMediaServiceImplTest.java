@@ -1,4 +1,386 @@
 package context.archive.service;
 
-public class FSMediaServiceImplTest {
+import context.archive.config.ArchiveConfig;
+import context.archive.config.ConfigArchive;
+import context.archive.model.LocationId;
+import context.archive.model.LocationState;
+import context.archive.model.Media;
+import context.archive.model.MediaEntity;
+import context.archive.model.MediaLocationEntity;
+import context.archive.model.MediaType;
+import context.archive.model.Storage;
+import context.archive.model.StorageMode;
+import context.archive.repository.MediaLocationRepository;
+import context.archive.repository.MediaRepository;
+import context.archive.service.io.FilePathStrategy;
+import context.archive.service.io.StorageRegistry;
+import context.archive.service.io.StorageService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
+import org.springframework.boot.persistence.autoconfigure.EntityScan;
+import org.springframework.context.annotation.Import;
+import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
+import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.when;
+
+@DataJpaTest
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+@TestPropertySource(properties = {
+        "spring.flyway.enabled=true",
+        "spring.jpa.hibernate.ddl-auto=none",
+        "spring.datasource.url=jdbc:h2:mem:archive_media;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+})
+@ContextConfiguration(classes = FSMediaServiceImplTest.JpaTestConfiguration.class)
+@Import({ArchiveConfig.class, MediaMapper.class, ArchiveLockManager.class, ReplicaManager.class, FSMediaServiceImpl.class})
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
+class FSMediaServiceImplTest {
+
+    private static final UUID ARCHIVE_ID = UUID.fromString("11111111-2222-3333-4444-555555555555");
+    private static final byte[] CONTENT = "archive-content".getBytes(UTF_8);
+    private static final byte[] OTHER_CONTENT = "other-content".getBytes(UTF_8);
+    private static final byte[] LARGE_CONTENT = new byte[256 * 1024 + 1];
+
+    @TempDir
+    private Path root;
+
+    @Autowired
+    private ArchiveConfig archiveConfig;
+    @Autowired
+    private MediaRepository mediaRepository;
+    @Autowired
+    private MediaLocationRepository mediaLocationRepository;
+    @Autowired
+    private FSMediaServiceImpl service;
+
+    @MockitoBean
+    private StorageRegistry storageRegistry;
+
+    private RecordingStorageService disk1;
+    private RecordingStorageService disk2;
+
+    @BeforeEach
+    void setUp() {
+        mediaLocationRepository.deleteAll();
+        mediaRepository.deleteAll();
+        archiveConfig.getArchives().clear();
+        archiveConfig.getArchives().add(archive(false));
+
+        disk1 = new RecordingStorageService(storage("disk1"));
+        disk2 = new RecordingStorageService(storage("disk2"));
+        lenient().when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), anyInt(), anyLong()))
+                .thenAnswer(invocation -> invocation.getArgument(1, Integer.class) == 1
+                        ? List.of(disk1)
+                        : List.of(disk1, disk2));
+        lenient().when(storageRegistry.storage(eq(ARCHIVE_ID), anyString()))
+                .thenAnswer(invocation -> invocation.getArgument(1, String.class).equals("disk1") ? disk1 : disk2);
+    }
+
+    @Test
+    void storesSmallTextInline() {
+        Media media = Media.builder().type(MediaType.PLAIN_TEXT).build();
+        byte[] content = "привет".getBytes(UTF_8);
+
+        service.saveContent(ARCHIVE_ID, media, content);
+
+        assertThat(service.getContent(media.getId())).isEqualTo(content);
+        assertThat(mediaRepository.findById(media.getId())).get()
+                .extracting(MediaEntity::getStorageMode).isEqualTo(StorageMode.INLINE);
+    }
+
+    @Test
+    void rejectsInvalidUtf8Text() {
+        Media media = Media.builder().type(MediaType.PLAIN_TEXT).build();
+
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> service.saveContent(ARCHIVE_ID, media, new byte[]{(byte) 0xc3, 0x28}));
+        assertThat(mediaRepository.count()).isZero();
+    }
+
+    @Test
+    void storesLargeBinaryAsSeparateFile() {
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+
+        service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT);
+
+        MediaEntity entity = mediaRepository.findById(media.getId()).orElseThrow();
+        assertThat(entity.getStorageMode()).isEqualTo(StorageMode.FILE);
+        assertThat(entity.getBodyText()).isNull();
+        assertThat(service.getContent(media.getId())).isEqualTo(LARGE_CONTENT);
+        MediaLocationEntity location = mediaLocationRepository
+                .findById(new LocationId(media.getId(), "disk1")).orElseThrow();
+        assertThat(location.getState()).isEqualTo(LocationState.AVAILABLE);
+        assertThat(root.resolve("disk1").resolve(location.getFilePath())).hasBinaryContent(LARGE_CONTENT);
+        assertThat(location.getFilePath()).endsWith(".bin");
+    }
+
+    @Test
+    void savingSameUuidAndContentIsIdempotent() {
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT);
+        MediaEntity before = mediaRepository.findById(media.getId()).orElseThrow();
+
+        service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT);
+
+        assertThat(mediaRepository.count()).isOne();
+        assertThat(mediaLocationRepository.count()).isOne();
+        assertThat(mediaRepository.findById(media.getId()).orElseThrow().getCreatedAt())
+                .isEqualTo(before.getCreatedAt());
+        assertThat(service.getContent(media.getId())).isEqualTo(LARGE_CONTENT);
+    }
+
+    @Test
+    void rejectsSameUuidWithDifferentContent() {
+        Media media = Media.builder().type(MediaType.PLAIN_TEXT).build();
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> service.saveContent(ARCHIVE_ID, media, OTHER_CONTENT));
+        assertThat(service.getContent(media.getId())).isEqualTo(CONTENT);
+    }
+
+    @Test
+    void findByIdMapsPersistedMetadata() {
+        LocalDateTime createdAt = LocalDateTime.of(2026, 1, 2, 3, 4, 5);
+        Media media = Media.builder()
+                .type(MediaType.PLAIN_TEXT)
+                .originalSourceType("telegram")
+                .originalSourcePath("channel/message")
+                .originalId("42")
+                .createdAt(createdAt)
+                .build();
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+
+        Media found = service.findById(media.getId()).orElseThrow();
+
+        assertThat(found.getId()).isEqualTo(media.getId());
+        assertThat(found.getType()).isEqualTo(MediaType.PLAIN_TEXT);
+        assertThat(found.getLength()).isEqualTo(CONTENT.length);
+        assertThat(found.getChecksum()).isEqualTo(media.getChecksum());
+        assertThat(found.getOriginalSourceType()).isEqualTo("telegram");
+        assertThat(found.getOriginalSourcePath()).isEqualTo("channel/message");
+        assertThat(found.getOriginalId()).isEqualTo("42");
+        assertThat(found.getBodyText()).isEqualTo(new String(CONTENT, UTF_8));
+        assertThat(found.getCreatedAt()).isEqualTo(createdAt);
+    }
+
+    @Test
+    void updateMetadataDoesNotChangeImmutableContent() {
+        Media media = Media.builder().type(MediaType.PLAIN_TEXT).createdAt(LocalDateTime.now()).build();
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+        MediaEntity before = mediaRepository.findById(media.getId()).orElseThrow();
+        Media update = Media.builder()
+                .id(media.getId())
+                .type(MediaType.CODE)
+                .length(999L)
+                .checksum("0".repeat(64))
+                .bodyText("replacement")
+                .createdAt(before.getCreatedAt().plusDays(1))
+                .originalSourceType("web")
+                .originalSourcePath("https://example.test/source")
+                .originalId("new-id")
+                .build();
+
+        service.updateMetadata(update);
+
+        MediaEntity after = mediaRepository.findById(media.getId()).orElseThrow();
+        assertThat(after.getType()).isEqualTo(MediaType.CODE);
+        assertThat(after.getOriginalSourceType()).isEqualTo("web");
+        assertThat(after.getOriginalSourcePath()).isEqualTo("https://example.test/source");
+        assertThat(after.getOriginalId()).isEqualTo("new-id");
+        assertThat(after.getLength()).isEqualTo(before.getLength());
+        assertThat(after.getChecksum()).isEqualTo(before.getChecksum());
+        assertThat(after.getBodyText()).isEqualTo(before.getBodyText());
+        assertThat(after.getCreatedAt()).isEqualTo(before.getCreatedAt());
+        assertThat(service.getContent(media.getId())).isEqualTo(CONTENT);
+    }
+
+    @Test
+    void rejectsMissingArchive() {
+        Media media = Media.builder().type(MediaType.PLAIN_TEXT).build();
+
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> service.saveContent(UUID.randomUUID(), media, CONTENT));
+        assertThat(mediaRepository.count()).isZero();
+    }
+
+    @Test
+    void savesAvailableReplicaWhenMirrorWriteFails() {
+        archiveConfig.getArchives().set(0, archive(true));
+        StorageService failingDisk = failingStorage("disk2");
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(2), anyLong()))
+                .thenReturn(List.of(disk1, failingDisk));
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+
+        service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT);
+
+        assertThat(service.getContent(media.getId())).isEqualTo(LARGE_CONTENT);
+        assertThat(mediaLocationRepository.findById(new LocationId(media.getId(), "disk1")))
+                .get().extracting(MediaLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+        assertThat(mediaLocationRepository.findById(new LocationId(media.getId(), "disk2")))
+                .get().extracting(MediaLocationEntity::getState).isEqualTo(LocationState.MISSING);
+    }
+
+    @Test
+    void rejectsSaveWhenEveryReplicaWriteFails() {
+        archiveConfig.getArchives().set(0, archive(true));
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(2), anyLong()))
+                .thenReturn(List.of(failingStorage("disk1"), failingStorage("disk2")));
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasMessageContaining(media.getId().toString());
+        assertThat(mediaRepository.findById(media.getId())).isEmpty();
+        assertThat(mediaLocationRepository.count()).isZero();
+    }
+
+    @Test
+    void readsAvailableLocationsRoundRobin() {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT);
+
+        assertThat(service.getContent(media.getId())).isEqualTo(LARGE_CONTENT);
+        assertThat(service.getContent(media.getId())).isEqualTo(LARGE_CONTENT);
+
+        assertThat(disk1.reads.get()).isOne();
+        assertThat(disk2.reads.get()).isOne();
+    }
+
+    @Test
+    void checksumFailureMarksLocationCorruptAndFallsBack() throws IOException {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT);
+        service.getContent(media.getId());
+        RecordingStorageService corruptDisk = disk1.reads.get() == 1 ? disk1 : disk2;
+        String relativePath = FilePathStrategy.filePath(media.getId(), archiveConfig.getPathDepth());
+        Files.write(root.resolve(corruptDisk.getStorage().getName()).resolve(relativePath), OTHER_CONTENT);
+        service.getContent(media.getId());
+
+        assertThat(service.getContent(media.getId())).isEqualTo(LARGE_CONTENT);
+
+        assertThat(mediaLocationRepository.findById(new LocationId(media.getId(), corruptDisk.getStorage().getName())))
+                .get().extracting(MediaLocationEntity::getState).isEqualTo(LocationState.CORRUPT);
+        assertThat(mediaLocationRepository.findById(new LocationId(media.getId(), otherDisk(corruptDisk).getStorage().getName())))
+                .get().extracting(MediaLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+    }
+
+    @Test
+    void verifiesInlineChecksumWhenEnabled() {
+        Media media = Media.builder().type(MediaType.PLAIN_TEXT).build();
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+        MediaEntity entity = mediaRepository.findById(media.getId()).orElseThrow();
+        entity.setBodyText("corrupted");
+        mediaRepository.saveAndFlush(entity);
+
+        assertThatIllegalStateException().isThrownBy(() -> service.getContent(media.getId()));
+    }
+
+    @Test
+    void databaseFailureRollsBackMetadataAndLeavesFileOrphan() {
+        Media media = Media.builder()
+                .type(MediaType.COMPLEX)
+                .originalSourceType("x".repeat(300))
+                .build();
+        UUID mediaId = UUID.randomUUID();
+        media.setId(mediaId);
+
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT))
+                .isInstanceOf(RuntimeException.class);
+
+        assertThat(mediaRepository.findById(mediaId)).isEmpty();
+        assertThat(mediaLocationRepository.count()).isZero();
+        assertThat(root.resolve("disk1").resolve(FilePathStrategy.filePath(mediaId, archiveConfig.getPathDepth())))
+                .hasBinaryContent(LARGE_CONTENT);
+    }
+
+    @Test
+    void rejectsMissingMediaAndMetadataUpdate() {
+        UUID mediaId = UUID.randomUUID();
+
+        assertThatThrownBy(() -> service.getContent(mediaId)).isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> service.updateMetadata(Media.builder().id(mediaId).type(MediaType.PLAIN_TEXT).build()))
+                .isInstanceOf(NoSuchElementException.class);
+    }
+
+    private ConfigArchive archive(boolean mirroring) {
+        ConfigArchive archive = new ConfigArchive();
+        archive.setId(ARCHIVE_ID);
+        archive.setName("main");
+        archive.setMirroringEnabled(mirroring);
+        archive.getStorages().add(storage("disk1"));
+        archive.getStorages().add(storage("disk2"));
+        return archive;
+    }
+
+    private Storage storage(String name) {
+        return new Storage(name, root.resolve(name).toString(), 10_000_000L);
+    }
+
+    private StorageService failingStorage(String name) {
+        return new StorageService(storage(name), archiveConfig.getPathDepth()) {
+            @Override
+            public synchronized String write(UUID id, byte[] bytes) {
+                throw new UncheckedIOException(new IOException("Injected write failure on " + name));
+            }
+        };
+    }
+
+    private RecordingStorageService otherDisk(RecordingStorageService disk) {
+        return disk == disk1 ? disk2 : disk1;
+    }
+
+    private static final class RecordingStorageService extends StorageService {
+
+        private final AtomicInteger reads = new AtomicInteger();
+
+        private RecordingStorageService(Storage storage) {
+            super(storage, 2);
+        }
+
+        @Override
+        public byte[] read(String relativePath) {
+            reads.incrementAndGet();
+            return super.read(relativePath);
+        }
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration
+    @EntityScan(basePackageClasses = MediaEntity.class)
+    @EnableJpaRepositories(basePackageClasses = MediaRepository.class)
+    static class JpaTestConfiguration {
+    }
 }
