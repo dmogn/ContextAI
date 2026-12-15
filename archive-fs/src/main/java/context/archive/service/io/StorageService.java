@@ -27,6 +27,7 @@ public class StorageService {
 
     public StorageService(Storage storage, int pathDepth) {
         this.storage = Objects.requireNonNull(storage, "storage");
+        FilePathStrategy.validatePathDepth(pathDepth);
         this.pathDepth = pathDepth;
         try {
             Path configuredRoot = Path.of(storage.getPath()).toAbsolutePath().normalize();
@@ -174,7 +175,11 @@ public class StorageService {
         try {
             temporary = Files.createTempFile(target.getParent(), target.getFileName() + ".tmp-", "");
             Files.write(temporary, bytes);
-            move(temporary, target, replace);
+            if (replace) {
+                moveReplacing(temporary, target);
+            } else {
+                Files.createLink(target, temporary);
+            }
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot write " + target, e);
         } finally {
@@ -188,19 +193,11 @@ public class StorageService {
         }
     }
 
-    private static void move(Path source, Path target, boolean replace) throws IOException {
+    private static void moveReplacing(Path source, Path target) throws IOException {
         try {
-            if (replace) {
-                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } else {
-                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
-            }
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (AtomicMoveNotSupportedException e) {
-            if (replace) {
-                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-            } else {
-                Files.move(source, target);
-            }
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

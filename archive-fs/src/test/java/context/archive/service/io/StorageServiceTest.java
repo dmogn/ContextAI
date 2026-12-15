@@ -9,8 +9,15 @@ import java.io.UncheckedIOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -130,8 +137,71 @@ class StorageServiceTest {
         assertThat(service.remainingCapacity()).isEqualTo(Files.getFileStore(root).getUsableSpace());
     }
 
+    @Test
+    void concurrentInstancesCannotOverwriteSameTarget(@TempDir Path root) throws Exception {
+        CyclicBarrier afterExistenceCheck = new CyclicBarrier(2);
+        StorageService first = new StorageService(storageWithCapacityBarrier("first", root, afterExistenceCheck), 2);
+        StorageService second = new StorageService(storageWithCapacityBarrier("second", root, afterExistenceCheck), 2);
+        UUID id = UUID.randomUUID();
+        String path = FilePathStrategy.filePath(id, 2);
+        List<byte[]> successfulContents = new ArrayList<>();
+        List<Throwable> failures = new ArrayList<>();
+
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            Future<byte[]> firstWrite = executor.submit(() -> {
+                first.write(id, CONTENT);
+                return CONTENT;
+            });
+            Future<byte[]> secondWrite = executor.submit(() -> {
+                second.write(id, OTHER_CONTENT);
+                return OTHER_CONTENT;
+            });
+            for (Future<byte[]> write : List.of(firstWrite, secondWrite)) {
+                try {
+                    successfulContents.add(write.get(15, TimeUnit.SECONDS));
+                } catch (ExecutionException e) {
+                    failures.add(e.getCause());
+                }
+            }
+        }
+
+        assertThat(successfulContents).hasSize(1);
+        assertThat(failures).hasSize(1);
+        assertThat(failures.get(0))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(FileAlreadyExistsException.class);
+        assertThat(root.resolve(path)).hasBinaryContent(successfulContents.get(0));
+        assertThat(temporaryFiles(root)).isEmpty();
+    }
+
+    @Test
+    void rejectsNegativePathDepth(@TempDir Path root) {
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> new StorageService(new Storage("disk", root.toString(), 1024L), -1));
+    }
+
+    @Test
+    void rejectsPathDepthAboveFifteen(@TempDir Path root) {
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> new StorageService(new Storage("disk", root.toString(), 1024L), 16));
+    }
+
     private static StorageService service(Path root, Long maxSize) {
         return new StorageService(new Storage("disk", root.toString(), maxSize), 2);
+    }
+
+    private static Storage storageWithCapacityBarrier(String name, Path root, CyclicBarrier barrier) {
+        return new Storage(name, root.toString(), 1024L) {
+            @Override
+            public Long getMaxSize() {
+                try {
+                    barrier.await(10, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new IllegalStateException("Capacity barrier failed", e);
+                }
+                return super.getMaxSize();
+            }
+        };
     }
 
     private static List<Path> temporaryFiles(Path root) throws IOException {

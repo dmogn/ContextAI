@@ -7,6 +7,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 class FilePathStrategyTest {
 
@@ -124,11 +125,15 @@ class FilePathStrategyTest {
     }
 
     @Test
-    void filePathWithNegativeDepthBehavesLikeZeroDepth() {
-        String path = FilePathStrategy.filePath(SAMPLE, -5);
+    void filePathRejectsNegativeDepth() {
+        assertThatIllegalArgumentException().isThrownBy(() -> FilePathStrategy.filePath(SAMPLE, -1));
+        assertThatIllegalArgumentException().isThrownBy(() -> FilePathStrategy.archiveFilePath(SAMPLE, -1));
+    }
 
-        assertThat(path).isEqualTo(SAMPLE_HEX + ".bin");
-        assertThat(countSeparators(path)).isZero();
+    @Test
+    void filePathRejectsDepthAboveFifteen() {
+        assertThatIllegalArgumentException().isThrownBy(() -> FilePathStrategy.filePath(SAMPLE, 16));
+        assertThatIllegalArgumentException().isThrownBy(() -> FilePathStrategy.archiveFilePath(SAMPLE, 16));
     }
 
     @Test

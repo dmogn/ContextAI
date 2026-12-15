@@ -23,6 +23,7 @@ public class FilePathStrategy {
     }
 
     private static String filePath(UUID id, int pathDepth, String extension) {
+        validatePathDepth(pathDepth);
         StringBuilder path = new StringBuilder();
         for (int i = 0; i < pathDepth; i++) {
             path.append(uuidToDirName(id, i));
@@ -31,6 +32,12 @@ public class FilePathStrategy {
         path.append(toHexString(id));
         path.append(extension);
         return path.toString();
+    }
+
+    static void validatePathDepth(int pathDepth) {
+        if (pathDepth < 0 || pathDepth > 15) {
+            throw new IllegalArgumentException("pathDepth must be between 0 and 15");
+        }
     }
 
     private static String uuidToDirName(UUID uuid, int level) {
