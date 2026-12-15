@@ -14,7 +14,8 @@ import context.archive.service.io.Checksums;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.util.Pair;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -28,8 +29,10 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW;
 
 @Service
 @RequiredArgsConstructor
@@ -41,6 +44,7 @@ public class FSMediaServiceImpl implements MediaService {
     private final MediaMapper mediaMapper;
     private final ArchiveLockManager archiveLockManager;
     private final ReplicaManager replicaManager;
+    private final PlatformTransactionManager transactionManager;
 
     @Override
     public Optional<Media> findById(UUID mediaId) {
@@ -51,14 +55,13 @@ public class FSMediaServiceImpl implements MediaService {
     }
 
     @Override
-    @Transactional
     public void saveContent(UUID archiveId, Media media, byte[] bytes) {
         if (archiveId == null || media == null || bytes == null || media.getType() == null) {
             throw new IllegalArgumentException("Archive id, media, media type and bytes cannot be null");
         }
         ConfigArchive archive = archive(archiveId);
         String text = isText(media.getType()) ? decodeUtf8(media, bytes) : null;
-        archiveLockManager.withArchiveLock(archiveId, () -> {
+        withLockedTransaction(archiveId, () -> {
             saveContent(archive, media, bytes, text);
             return null;
         });
@@ -103,17 +106,27 @@ public class FSMediaServiceImpl implements MediaService {
     }
 
     @Override
-    @Transactional
     public void updateMetadata(Media media) {
         if (media == null || media.getId() == null || media.getType() == null) {
             throw new IllegalArgumentException("Media, media id and media type cannot be null");
         }
-        MediaEntity entity = mediaRepository.findById(media.getId())
-                .orElseThrow(() -> new NoSuchElementException("Media not found: " + media.getId()));
-        archiveLockManager.withArchiveLock(entity.getArchiveId(), () -> {
+        UUID archiveId = mediaRepository.findById(media.getId())
+                .orElseThrow(() -> new NoSuchElementException("Media not found: " + media.getId()))
+                .getArchiveId();
+        withLockedTransaction(archiveId, () -> {
+            MediaEntity entity = mediaRepository.findById(media.getId())
+                    .orElseThrow(() -> new NoSuchElementException("Media not found: " + media.getId()));
             mediaMapper.updateMetadata(entity, media);
             mediaRepository.save(entity);
             return null;
+        });
+    }
+
+    private <T> T withLockedTransaction(UUID archiveId, Supplier<T> action) {
+        return archiveLockManager.withArchiveLock(archiveId, () -> {
+            TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+            transaction.setPropagationBehavior(PROPAGATION_REQUIRES_NEW);
+            return transaction.execute(status -> action.get());
         });
     }
 

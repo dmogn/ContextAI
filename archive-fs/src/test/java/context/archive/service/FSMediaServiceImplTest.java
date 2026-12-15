@@ -12,12 +12,15 @@ import context.archive.model.Storage;
 import context.archive.model.StorageMode;
 import context.archive.repository.MediaLocationRepository;
 import context.archive.repository.MediaRepository;
+import context.archive.service.io.Checksums;
 import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageRegistry;
 import context.archive.service.io.StorageService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.SpringBootConfiguration;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -37,13 +40,22 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -118,9 +130,10 @@ class FSMediaServiceImplTest {
                 .extracting(MediaEntity::getStorageMode).isEqualTo(StorageMode.INLINE);
     }
 
-    @Test
-    void rejectsInvalidUtf8Text() {
-        Media media = Media.builder().type(MediaType.PLAIN_TEXT).build();
+    @ParameterizedTest
+    @EnumSource(value = MediaType.class, names = {"PLAIN_TEXT", "FORMATTED_TEXT", "CODE"})
+    void rejectsInvalidUtf8Text(MediaType type) {
+        Media media = Media.builder().type(type).build();
 
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> service.saveContent(ARCHIVE_ID, media, new byte[]{(byte) 0xc3, 0x28}));
@@ -160,6 +173,47 @@ class FSMediaServiceImplTest {
     }
 
     @Test
+    void concurrentSameUuidAndContentCallsAreIdempotent() throws Exception {
+        UUID mediaId = UUID.randomUUID();
+        List<Future<byte[]>> calls = concurrentSaves(mediaId, ignored -> CONTENT, 12);
+
+        for (Future<byte[]> call : calls) {
+            assertThatCode(() -> call.get(30, SECONDS)).doesNotThrowAnyException();
+        }
+
+        assertThat(mediaRepository.count()).isOne();
+        assertThat(mediaRepository.findById(mediaId)).isPresent();
+    }
+
+    @Test
+    void concurrentSameUuidWithDifferentContentHasOneWinnerAndImmutableFailures() throws Exception {
+        for (int round = 0; round < 5; round++) {
+            UUID mediaId = UUID.randomUUID();
+            List<Future<byte[]>> calls = concurrentSaves(mediaId,
+                    index -> ("content-" + index).getBytes(UTF_8), 12);
+            List<byte[]> successes = new ArrayList<>();
+            List<Throwable> failures = new ArrayList<>();
+
+            for (Future<byte[]> call : calls) {
+                try {
+                    successes.add(call.get(30, SECONDS));
+                } catch (ExecutionException e) {
+                    failures.add(e.getCause());
+                }
+            }
+
+            assertThat(successes).hasSize(1);
+            assertThat(failures).hasSize(calls.size() - 1)
+                    .allSatisfy(failure -> assertThat(failure)
+                            .isInstanceOf(IllegalArgumentException.class)
+                            .hasMessage("Media content is immutable: " + mediaId));
+            assertThat(mediaRepository.count()).isEqualTo(round + 1L);
+            assertThat(mediaRepository.findById(mediaId).orElseThrow().getChecksum())
+                    .isEqualTo(Checksums.sha256(successes.get(0)));
+        }
+    }
+
+    @Test
     void rejectsSameUuidWithDifferentContent() {
         Media media = Media.builder().type(MediaType.PLAIN_TEXT).build();
         service.saveContent(ARCHIVE_ID, media, CONTENT);
@@ -196,9 +250,12 @@ class FSMediaServiceImplTest {
 
     @Test
     void updateMetadataDoesNotChangeImmutableContent() {
-        Media media = Media.builder().type(MediaType.PLAIN_TEXT).createdAt(LocalDateTime.now()).build();
-        service.saveContent(ARCHIVE_ID, media, CONTENT);
+        archiveConfig.getArchives().set(0, archive(true));
+        Media media = Media.builder().type(MediaType.COMPLEX).createdAt(LocalDateTime.now()).build();
+        service.saveContent(ARCHIVE_ID, media, LARGE_CONTENT);
         MediaEntity before = mediaRepository.findById(media.getId()).orElseThrow();
+        List<MediaLocationEntity> locationsBefore = mediaLocationRepository
+                .findByIdObjectIdOrderByIdStorageNameAsc(media.getId());
         Media update = Media.builder()
                 .id(media.getId())
                 .type(MediaType.CODE)
@@ -218,11 +275,16 @@ class FSMediaServiceImplTest {
         assertThat(after.getOriginalSourceType()).isEqualTo("web");
         assertThat(after.getOriginalSourcePath()).isEqualTo("https://example.test/source");
         assertThat(after.getOriginalId()).isEqualTo("new-id");
+        assertThat(after.getArchiveId()).isEqualTo(before.getArchiveId());
+        assertThat(after.getStorageMode()).isEqualTo(before.getStorageMode());
         assertThat(after.getLength()).isEqualTo(before.getLength());
         assertThat(after.getChecksum()).isEqualTo(before.getChecksum());
         assertThat(after.getBodyText()).isEqualTo(before.getBodyText());
         assertThat(after.getCreatedAt()).isEqualTo(before.getCreatedAt());
-        assertThat(service.getContent(media.getId())).isEqualTo(CONTENT);
+        assertThat(mediaLocationRepository.findByIdObjectIdOrderByIdStorageNameAsc(media.getId()))
+                .usingRecursiveComparison().isEqualTo(locationsBefore);
+        assertThat(locationsBefore).hasSize(2);
+        assertThat(service.getContent(media.getId())).isEqualTo(LARGE_CONTENT);
     }
 
     @Test
@@ -333,6 +395,38 @@ class FSMediaServiceImplTest {
         assertThatThrownBy(() -> service.getContent(mediaId)).isInstanceOf(NoSuchElementException.class);
         assertThatThrownBy(() -> service.updateMetadata(Media.builder().id(mediaId).type(MediaType.PLAIN_TEXT).build()))
                 .isInstanceOf(NoSuchElementException.class);
+    }
+
+    private List<Future<byte[]>> concurrentSaves(UUID mediaId, IntFunction<byte[]> content, int callers)
+            throws InterruptedException {
+        ExecutorService executor = Executors.newFixedThreadPool(callers);
+        CountDownLatch ready = new CountDownLatch(callers);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<byte[]>> calls = new ArrayList<>(callers);
+        boolean started = false;
+        try {
+            for (int index = 0; index < callers; index++) {
+                int callIndex = index;
+                calls.add(executor.submit(() -> {
+                    ready.countDown();
+                    start.await();
+                    Media media = Media.builder().id(mediaId).type(MediaType.PLAIN_TEXT).build();
+                    byte[] bytes = content.apply(callIndex);
+                    service.saveContent(ARCHIVE_ID, media, bytes);
+                    return bytes;
+                }));
+            }
+            assertThat(ready.await(10, SECONDS)).isTrue();
+            start.countDown();
+            started = true;
+            executor.shutdown();
+            return calls;
+        } finally {
+            if (!started) {
+                start.countDown();
+                executor.shutdownNow();
+            }
+        }
     }
 
     private ConfigArchive archive(boolean mirroring) {
