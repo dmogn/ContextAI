@@ -2,10 +2,12 @@ package context.archive.service;
 
 import context.archive.config.ArchiveConfig;
 import context.archive.config.ConfigArchive;
+import context.archive.model.BucketLocationEntity;
 import context.archive.model.LocationId;
 import context.archive.model.LocationState;
 import context.archive.model.MediaEntity;
 import context.archive.model.MediaLocationEntity;
+import context.archive.repository.BucketLocationRepository;
 import context.archive.repository.MediaLocationRepository;
 import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageRegistry;
@@ -13,6 +15,7 @@ import context.archive.service.io.StorageService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.io.File;
 import java.io.UncheckedIOException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -28,6 +31,7 @@ public class ReplicaManager {
     private final ArchiveConfig archiveConfig;
     private final StorageRegistry storageRegistry;
     private final MediaLocationRepository mediaLocationRepository;
+    private final BucketLocationRepository bucketLocationRepository;
     private final AtomicInteger roundRobin = new AtomicInteger();
 
     public List<MediaLocationEntity> writeFile(UUID archiveId, MediaEntity media, byte[] bytes) {
@@ -79,6 +83,29 @@ public class ReplicaManager {
         location.setState(LocationState.CORRUPT);
         location.setLastCheckedAt(LocalDateTime.now());
         mediaLocationRepository.save(location);
+    }
+
+    public List<BucketLocationEntity> readBucketLocations(UUID bucketId) {
+        List<BucketLocationEntity> locations = new ArrayList<>(bucketLocationRepository
+                .findByIdObjectIdOrderByIdStorageNameAsc(bucketId).stream()
+                .filter(location -> location.getState() == LocationState.AVAILABLE)
+                .toList());
+        if (locations.size() > 1) {
+            int rotation = roundRobin.getAndUpdate(current -> current == Integer.MAX_VALUE ? 0 : current + 1);
+            Collections.rotate(locations, -Math.floorMod(rotation, locations.size()));
+        }
+        return locations;
+    }
+
+    public File bucketFile(BucketLocationEntity location) {
+        return storageRegistry.storage(location.getArchiveId(), location.getId().getStorageName())
+                .file(location.getFilePath());
+    }
+
+    public void markCorrupt(BucketLocationEntity location) {
+        location.setState(LocationState.CORRUPT);
+        location.setLastCheckedAt(LocalDateTime.now());
+        bucketLocationRepository.save(location);
     }
 
     private MediaLocationEntity location(UUID archiveId, MediaEntity media, StorageService storage) {

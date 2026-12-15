@@ -2,15 +2,23 @@ package context.archive.service;
 
 import context.archive.config.ArchiveConfig;
 import context.archive.config.ConfigArchive;
+import context.archive.compress.ArchiveFactory;
+import context.archive.compress.in.InputNaturalOrderIterator;
+import context.archive.compress.random.FSFileArchive;
 import context.archive.model.Bucket;
+import context.archive.model.BucketEntity;
+import context.archive.model.BucketLocationEntity;
 import context.archive.model.Media;
 import context.archive.model.MediaEntity;
 import context.archive.model.MediaLocationEntity;
 import context.archive.model.MediaType;
 import context.archive.model.StorageMode;
+import context.archive.repository.BucketRepository;
 import context.archive.repository.MediaLocationRepository;
 import context.archive.repository.MediaRepository;
+import context.archive.service.bucket.ActiveBucketManager;
 import context.archive.service.io.Checksums;
+import context.archive.service.io.FilePathStrategy;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.util.Pair;
 import org.springframework.stereotype.Service;
@@ -41,9 +49,11 @@ public class FSMediaServiceImpl implements MediaService {
     private final ArchiveConfig archiveConfig;
     private final MediaRepository mediaRepository;
     private final MediaLocationRepository mediaLocationRepository;
+    private final BucketRepository bucketRepository;
     private final MediaMapper mediaMapper;
     private final ArchiveLockManager archiveLockManager;
     private final ReplicaManager replicaManager;
+    private final ActiveBucketManager activeBucketManager;
     private final PlatformTransactionManager transactionManager;
 
     @Override
@@ -102,7 +112,12 @@ public class FSMediaServiceImpl implements MediaService {
             mediaLocationRepository.saveAll(locations);
             return;
         }
-        throw new IllegalStateException("ZIP storage is not implemented for media " + media.getId());
+        media.setBodyText(null);
+        entity.setBodyText(null);
+        entity.setStorageMode(StorageMode.ZIP);
+        BucketEntity bucket = activeBucketManager.append(archive.getId(), entity, bytes);
+        entity.setBucketId(bucket.getId());
+        mediaRepository.save(entity);
     }
 
     @Override
@@ -137,7 +152,9 @@ public class FSMediaServiceImpl implements MediaService {
         }
         MediaEntity entity = mediaRepository.findById(mediaId)
                 .orElseThrow(() -> new NoSuchElementException("Media not found: " + mediaId));
-        return archiveLockManager.withArchiveLock(entity.getArchiveId(), () -> readContent(entity));
+        return archiveLockManager.withArchiveLock(entity.getArchiveId(), () -> readContent(
+                mediaRepository.findById(mediaId)
+                        .orElseThrow(() -> new NoSuchElementException("Media not found: " + mediaId))));
     }
 
     private byte[] readContent(MediaEntity entity) {
@@ -149,8 +166,11 @@ public class FSMediaServiceImpl implements MediaService {
             verifyChecksum(entity, bytes);
             return bytes;
         }
+        if (entity.getStorageMode() == StorageMode.ZIP) {
+            return readZipContent(entity);
+        }
         if (entity.getStorageMode() != StorageMode.FILE) {
-            throw new IllegalStateException("ZIP content is not implemented for media " + entity.getId());
+            throw new IllegalStateException("Unsupported storage mode for media " + entity.getId());
         }
 
         List<IOException> failures = new ArrayList<>();
@@ -172,6 +192,37 @@ public class FSMediaServiceImpl implements MediaService {
         }
         IOException cause = failures.isEmpty()
                 ? new IOException("No available file replicas")
+                : failures.get(0);
+        UncheckedIOException failure = new UncheckedIOException("Cannot read media " + entity.getId(), cause);
+        failures.stream().skip(1).forEach(failure::addSuppressed);
+        throw failure;
+    }
+
+    private byte[] readZipContent(MediaEntity entity) {
+        activeBucketManager.closeBucket(entity.getBucketId());
+        List<IOException> failures = new ArrayList<>();
+        for (BucketLocationEntity location : replicaManager.readBucketLocations(entity.getBucketId())) {
+            try (FSFileArchive archive = new ArchiveFactory().initFSFileArchive(
+                    ArchiveFactory.ArchiveImplementation.ZIP, replicaManager.bucketFile(location))) {
+                byte[] bytes = archive.get(FilePathStrategy.entryName(entity.getId()));
+                if (bytes == null) {
+                    throw new IOException("ZIP entry not found for media " + entity.getId());
+                }
+                if (archiveConfig.isVerifyChecksum() && !Checksums.matches(bytes, entity.getChecksum())) {
+                    throw new IOException("Checksum mismatch for media " + entity.getId()
+                            + " on storage " + location.getId().getStorageName());
+                }
+                return bytes;
+            } catch (UncheckedIOException e) {
+                failures.add(e.getCause());
+                replicaManager.markCorrupt(location);
+            } catch (IOException | IllegalArgumentException e) {
+                failures.add(e instanceof IOException ioException ? ioException : new IOException(e));
+                replicaManager.markCorrupt(location);
+            }
+        }
+        IOException cause = failures.isEmpty()
+                ? new IOException("No available ZIP replicas")
                 : failures.get(0);
         UncheckedIOException failure = new UncheckedIOException("Cannot read media " + entity.getId(), cause);
         failures.stream().skip(1).forEach(failure::addSuppressed);
@@ -209,17 +260,57 @@ public class FSMediaServiceImpl implements MediaService {
 
     @Override
     public Optional<Bucket> getMediaChannel(Media media) {
-        //TODO
-        throw new IllegalStateException("Not yet implemented");
+        if (media == null || media.getId() == null) {
+            throw new IllegalArgumentException("Media and media id cannot be null");
+        }
+        return mediaRepository.findById(media.getId())
+                .filter(entity -> entity.getBucketId() != null)
+                .flatMap(entity -> bucketMetadata(entity.getBucketId()));
     }
 
     @Override
     public Optional<Bucket> getBucketMetadata(UUID bucketId) {
-        return Optional.empty();
+        if (bucketId == null) {
+            throw new IllegalArgumentException("Bucket id cannot be null");
+        }
+        return bucketMetadata(bucketId);
+    }
+
+    private Optional<Bucket> bucketMetadata(UUID bucketId) {
+        return bucketRepository.findById(bucketId).map(FSArchiveServiceImpl::toBucket);
     }
 
     @Override
     public Iterator<Pair<Media, byte[]>> mediaIteratorInNaturalOrder(Bucket bucket) {
-        return new FSBucketNOIterator(bucket, mediaRepository);
+        if (bucket == null || bucket.getId() == null) {
+            throw new IllegalArgumentException("Bucket and bucket id cannot be null");
+        }
+        BucketEntity entity = bucketEntity(bucket.getId());
+        return archiveLockManager.withArchiveLock(entity.getArchiveId(), () -> {
+            activeBucketManager.closeBucket(bucket.getId());
+            List<IOException> failures = new ArrayList<>();
+            for (BucketLocationEntity location : replicaManager.readBucketLocations(bucket.getId())) {
+                try {
+                    InputNaturalOrderIterator input = new ArchiveFactory().initInputNaturalOrderIterator(
+                            ArchiveFactory.ArchiveImplementation.ZIP, replicaManager.bucketFile(location));
+                    return new FSBucketNOIterator(bucket, mediaRepository, mediaMapper, input);
+                } catch (UncheckedIOException | IllegalArgumentException e) {
+                    failures.add(e instanceof UncheckedIOException unchecked
+                            ? unchecked.getCause() : new IOException(e));
+                    replicaManager.markCorrupt(location);
+                }
+            }
+            IOException cause = failures.isEmpty()
+                    ? new IOException("No available ZIP replicas")
+                    : failures.get(0);
+            UncheckedIOException failure = new UncheckedIOException("Cannot iterate bucket " + bucket.getId(), cause);
+            failures.stream().skip(1).forEach(failure::addSuppressed);
+            throw failure;
+        });
+    }
+
+    private BucketEntity bucketEntity(UUID bucketId) {
+        return bucketRepository.findById(bucketId)
+                .orElseThrow(() -> new NoSuchElementException("Bucket not found: " + bucketId));
     }
 }

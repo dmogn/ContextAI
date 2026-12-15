@@ -1,7 +1,12 @@
 package context.archive.service;
 
+import context.archive.compress.in.InputNaturalOrderIterator;
 import context.archive.config.ArchiveConfig;
 import context.archive.config.ConfigArchive;
+import context.archive.model.Bucket;
+import context.archive.model.BucketEntity;
+import context.archive.model.BucketLocationEntity;
+import context.archive.model.BucketState;
 import context.archive.model.LocationId;
 import context.archive.model.LocationState;
 import context.archive.model.Media;
@@ -10,8 +15,11 @@ import context.archive.model.MediaLocationEntity;
 import context.archive.model.MediaType;
 import context.archive.model.Storage;
 import context.archive.model.StorageMode;
+import context.archive.repository.BucketLocationRepository;
+import context.archive.repository.BucketRepository;
 import context.archive.repository.MediaLocationRepository;
 import context.archive.repository.MediaRepository;
+import context.archive.service.bucket.ActiveBucketManager;
 import context.archive.service.io.Checksums;
 import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageRegistry;
@@ -36,6 +44,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,6 +52,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -74,7 +84,8 @@ import static org.mockito.Mockito.when;
         "spring.datasource.url=jdbc:h2:mem:archive_media;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
 })
 @ContextConfiguration(classes = FSMediaServiceImplTest.JpaTestConfiguration.class)
-@Import({ArchiveConfig.class, MediaMapper.class, ArchiveLockManager.class, ReplicaManager.class, FSMediaServiceImpl.class})
+@Import({ArchiveConfig.class, MediaMapper.class, ArchiveLockManager.class, ReplicaManager.class,
+        ActiveBucketManager.class, FSMediaServiceImpl.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class FSMediaServiceImplTest {
 
@@ -93,6 +104,12 @@ class FSMediaServiceImplTest {
     @Autowired
     private MediaLocationRepository mediaLocationRepository;
     @Autowired
+    private BucketRepository bucketRepository;
+    @Autowired
+    private BucketLocationRepository bucketLocationRepository;
+    @Autowired
+    private ActiveBucketManager activeBucketManager;
+    @Autowired
     private FSMediaServiceImpl service;
 
     @MockitoBean
@@ -103,8 +120,11 @@ class FSMediaServiceImplTest {
 
     @BeforeEach
     void setUp() {
+        activeBucketManager.closeAll();
         mediaLocationRepository.deleteAll();
+        bucketLocationRepository.deleteAll();
         mediaRepository.deleteAll();
+        bucketRepository.deleteAll();
         archiveConfig.getArchives().clear();
         archiveConfig.getArchives().add(archive(false));
 
@@ -389,6 +409,163 @@ class FSMediaServiceImplTest {
     }
 
     @Test
+    void closesActiveZipBeforeReadAndPreservesNaturalOrder() throws IOException {
+        archiveConfig.setSizeLimitForInlineText(16);
+        Media first = Media.builder().type(MediaType.PLAIN_TEXT).build();
+        Media second = Media.builder().type(MediaType.PLAIN_TEXT).build();
+        byte[] firstBytes = "first-medium-text".repeat(1024).getBytes(UTF_8);
+        byte[] secondBytes = "second-medium-text".repeat(1024).getBytes(UTF_8);
+        service.saveContent(ARCHIVE_ID, first, firstBytes);
+        service.saveContent(ARCHIVE_ID, second, secondBytes);
+        Bucket bucket = service.getMediaChannel(first).orElseThrow();
+
+        assertThat(service.getContent(first.getId())).isEqualTo(firstBytes);
+        BucketEntity sealed = bucketRepository.findById(bucket.getId()).orElseThrow();
+        assertThat(sealed.getState()).isEqualTo(BucketState.SEALED);
+        assertThat(sealed.getMediaCount()).isEqualTo(2L);
+        assertThat(sealed.getSize()).isEqualTo(firstBytes.length + secondBytes.length);
+        var iterator = service.mediaIteratorInNaturalOrder(bucket);
+        assertThat(iterator).toIterable().extracting(pair -> pair.getFirst().getId())
+                .containsExactly(first.getId(), second.getId());
+
+        BucketLocationEntity location = bucketLocationRepository
+                .findById(new LocationId(bucket.getId(), "disk1")).orElseThrow();
+        Files.delete(root.resolve("disk1").resolve(location.getFilePath()));
+    }
+
+    @Test
+    void closesZipAtCountLimitAndStartsNextBucket() {
+        archiveConfig.setCountLimitForArchive(2);
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        Media third = Media.builder().type(MediaType.COMPLEX).build();
+
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+        service.saveContent(ARCHIVE_ID, third, CONTENT);
+
+        BucketEntity firstBucket = bucketRepository.findById(
+                mediaRepository.findById(first.getId()).orElseThrow().getBucketId()).orElseThrow();
+        BucketEntity secondBucket = bucketRepository.findById(
+                mediaRepository.findById(third.getId()).orElseThrow().getBucketId()).orElseThrow();
+        assertThat(firstBucket.getId()).isNotEqualTo(secondBucket.getId());
+        assertThat(firstBucket.getState()).isEqualTo(BucketState.SEALED);
+        assertThat(firstBucket.getMediaCount()).isEqualTo(2L);
+        assertThat(firstBucket.getSize()).isEqualTo(CONTENT.length + OTHER_CONTENT.length);
+        assertThat(secondBucket.getState()).isEqualTo(BucketState.ACTIVE);
+        assertThat(service.getContent(third.getId())).isEqualTo(CONTENT);
+    }
+
+    @Test
+    void closesZipWhenSizeLimitIsReached() {
+        archiveConfig.setSizeLimitForArchive(CONTENT.length + OTHER_CONTENT.length);
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+
+        BucketEntity bucket = bucketRepository.findById(
+                mediaRepository.findById(first.getId()).orElseThrow().getBucketId()).orElseThrow();
+        assertThat(bucket.getState()).isEqualTo(BucketState.SEALED);
+        assertThat(bucket.getMediaCount()).isEqualTo(2L);
+        assertThat(bucket.getSize()).isEqualTo(archiveConfig.getSizeLimitForArchive());
+        assertThat(service.getContent(second.getId())).isEqualTo(OTHER_CONTENT);
+    }
+
+    @Test
+    void returnsZipBucketMetadataWithoutClosingIt() {
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+        UUID bucketId = mediaRepository.findById(media.getId()).orElseThrow().getBucketId();
+
+        Bucket byMedia = service.getMediaChannel(media).orElseThrow();
+        Bucket byId = service.getBucketMetadata(bucketId).orElseThrow();
+
+        assertThat(byMedia.getId()).isEqualTo(bucketId);
+        assertThat(byId.getMediaCount()).isOne();
+        assertThat(byId.getSize()).isEqualTo(CONTENT.length);
+        assertThat(bucketRepository.findById(bucketId)).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.ACTIVE);
+        assertThat(service.getBucketMetadata(UUID.randomUUID())).isEmpty();
+    }
+
+    @Test
+    void preservesAvailableZipReplicaWhenMirrorOpenFails() {
+        archiveConfig.getArchives().set(0, archive(true));
+        StorageService failingDisk = failingArchiveStorage("disk2");
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(2), anyLong()))
+                .thenReturn(List.of(disk1, failingDisk));
+        when(storageRegistry.storage(ARCHIVE_ID, "disk2")).thenReturn(failingDisk);
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+
+        service.saveContent(ARCHIVE_ID, media, CONTENT);
+
+        assertThat(service.getContent(media.getId())).isEqualTo(CONTENT);
+        UUID bucketId = mediaRepository.findById(media.getId()).orElseThrow().getBucketId();
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk1")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk2")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.MISSING);
+    }
+
+    @Test
+    void databaseRollbackDoesNotAdvanceActiveZipCounts() {
+        Media invalidBeforeCreate = Media.builder()
+                .type(MediaType.COMPLEX)
+                .originalSourceType("x".repeat(300))
+                .build();
+
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, invalidBeforeCreate, CONTENT))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(mediaRepository.count()).isZero();
+        assertThat(bucketRepository.count()).isZero();
+
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        Media invalidExisting = Media.builder()
+                .type(MediaType.COMPLEX)
+                .originalSourceType("x".repeat(300))
+                .build();
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, invalidExisting, OTHER_CONTENT))
+                .isInstanceOf(RuntimeException.class);
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+
+        assertThat(mediaRepository.count()).isEqualTo(2L);
+        assertThat(bucketRepository.count()).isOne();
+        BucketEntity bucket = bucketRepository.findAll().get(0);
+        assertThat(bucket.getMediaCount()).isEqualTo(2L);
+        assertThat(bucket.getSize()).isEqualTo(CONTENT.length + OTHER_CONTENT.length);
+        assertThat(service.getContent(first.getId())).isEqualTo(CONTENT);
+        assertThat(service.getContent(second.getId())).isEqualTo(OTHER_CONTENT);
+    }
+
+    @Test
+    void iteratorClosesArchiveWhenInitializationFails() {
+        MediaRepository failingRepository = org.mockito.Mockito.mock(MediaRepository.class);
+        when(failingRepository.findByBucketIdOrderById(org.mockito.ArgumentMatchers.any()))
+                .thenThrow(new IllegalStateException("Injected metadata failure"));
+        AtomicInteger closes = new AtomicInteger();
+        InputNaturalOrderIterator input = new InputNaturalOrderIterator() {
+            @Override
+            public Optional<org.springframework.data.util.Pair<String, byte[]>> next() {
+                return Optional.empty();
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+            }
+        };
+        Bucket bucket = Bucket.builder().id(UUID.randomUUID()).build();
+
+        assertThatIllegalStateException()
+                .isThrownBy(() -> new FSBucketNOIterator(bucket, failingRepository, new MediaMapper(), input));
+        assertThat(closes).hasValue(1);
+    }
+
+    @Test
     void rejectsMissingMediaAndMetadataUpdate() {
         UUID mediaId = UUID.randomUUID();
 
@@ -448,6 +625,15 @@ class FSMediaServiceImplTest {
             @Override
             public synchronized String write(UUID id, byte[] bytes) {
                 throw new UncheckedIOException(new IOException("Injected write failure on " + name));
+            }
+        };
+    }
+
+    private StorageService failingArchiveStorage(String name) {
+        return new StorageService(storage(name), archiveConfig.getPathDepth()) {
+            @Override
+            public OutputStream openArchiveOutputStream(UUID id) {
+                throw new UncheckedIOException(new IOException("Injected ZIP open failure on " + name));
             }
         };
     }

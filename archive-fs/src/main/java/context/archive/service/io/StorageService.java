@@ -3,7 +3,9 @@ package context.archive.service.io;
 import context.archive.model.Storage;
 import lombok.Getter;
 
+import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
@@ -12,6 +14,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -68,6 +71,23 @@ public class StorageService {
             return Files.readAllBytes(resolve(relativePath));
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot read " + relativePath + " from storage " + storage.getName(), e);
+        }
+    }
+
+    public File file(String relativePath) {
+        return resolve(relativePath).toFile();
+    }
+
+    public synchronized OutputStream openArchiveOutputStream(UUID id) {
+        Objects.requireNonNull(id, "id");
+        String relativePath = FilePathStrategy.archiveFilePath(id, pathDepth);
+        Path target = resolve(relativePath);
+        try {
+            createParentDirectories(target);
+            return Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot create archive " + relativePath
+                    + " in storage " + storage.getName(), e);
         }
     }
 

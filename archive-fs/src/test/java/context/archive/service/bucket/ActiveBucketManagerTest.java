@@ -1,0 +1,167 @@
+package context.archive.service.bucket;
+
+import context.archive.compress.ArchiveFactory;
+import context.archive.config.ArchiveConfig;
+import context.archive.config.ConfigArchive;
+import context.archive.model.BucketEntity;
+import context.archive.model.BucketLocationEntity;
+import context.archive.model.BucketState;
+import context.archive.model.LocationId;
+import context.archive.model.LocationState;
+import context.archive.model.MediaEntity;
+import context.archive.model.Storage;
+import context.archive.repository.BucketLocationRepository;
+import context.archive.repository.BucketRepository;
+import context.archive.repository.MediaRepository;
+import context.archive.service.io.StorageRegistry;
+import context.archive.service.io.StorageService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
+import org.springframework.boot.persistence.autoconfigure.EntityScan;
+import org.springframework.context.annotation.Import;
+import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
+import org.springframework.test.context.ContextConfiguration;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.when;
+
+@DataJpaTest
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+@TestPropertySource(properties = {
+        "spring.flyway.enabled=true",
+        "spring.jpa.hibernate.ddl-auto=none",
+        "spring.datasource.url=jdbc:h2:mem:active_bucket;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
+})
+@ContextConfiguration(classes = ActiveBucketManagerTest.JpaTestConfiguration.class)
+@Import({ArchiveConfig.class, ActiveBucketManager.class})
+@Transactional(propagation = Propagation.NOT_SUPPORTED)
+class ActiveBucketManagerTest {
+
+    private static final UUID ARCHIVE_ID = UUID.fromString("11111111-2222-3333-4444-555555555555");
+
+    @TempDir
+    private Path root;
+
+    @Autowired
+    private ArchiveConfig archiveConfig;
+
+    @Autowired
+    private BucketRepository bucketRepository;
+
+    @Autowired
+    private BucketLocationRepository bucketLocationRepository;
+
+    @Autowired
+    private ActiveBucketManager manager;
+
+    @MockitoBean
+    private StorageRegistry storageRegistry;
+
+    private StorageService disk1;
+    private StorageService disk2;
+
+    @BeforeEach
+    void setUp() {
+        manager.closeAll();
+        bucketLocationRepository.deleteAll();
+        bucketRepository.deleteAll();
+        archiveConfig.getArchives().clear();
+        ConfigArchive archive = new ConfigArchive();
+        archive.setId(ARCHIVE_ID);
+        archive.setName("main");
+        archiveConfig.getArchives().add(archive);
+        disk1 = new StorageService(new Storage("disk1", root.resolve("disk1").toString(), 750L), 2);
+        disk2 = new StorageService(new Storage("disk2", root.resolve("disk2").toString(), 10_000L), 2);
+    }
+
+    @Test
+    void closesBucketBeforeAppendWhenSelectedStorageLacksCapacity() {
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenReturn(List.of(disk1), List.of(disk2));
+        byte[] firstBytes = new byte[500];
+        byte[] secondBytes = new byte[300];
+        new java.util.Random(1).nextBytes(firstBytes);
+        new java.util.Random(2).nextBytes(secondBytes);
+        MediaEntity first = media(firstBytes);
+        MediaEntity second = media(secondBytes);
+
+        BucketEntity firstBucket = manager.append(ARCHIVE_ID, first, firstBytes);
+        BucketEntity secondBucket = manager.append(ARCHIVE_ID, second, secondBytes);
+
+        assertThat(secondBucket.getId()).isNotEqualTo(firstBucket.getId());
+        assertThat(bucketRepository.findById(firstBucket.getId())).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+        assertThat(bucketLocationRepository.findById(new LocationId(firstBucket.getId(), "disk1")))
+                .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+        assertThat(secondBucket.getState()).isEqualTo(BucketState.ACTIVE);
+        manager.closeAll();
+    }
+
+    @Test
+    void closeAllSealsReadableZipAndAvailableLocations() {
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenReturn(List.of(disk2));
+        byte[] bytes = "zip-entry-content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        MediaEntity media = media(bytes);
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media, bytes);
+
+        manager.closeAll();
+
+        BucketEntity sealed = bucketRepository.findById(bucket.getId()).orElseThrow();
+        assertThat(sealed.getState()).isEqualTo(BucketState.SEALED);
+        assertThat(sealed.getSealedAt()).isNotNull();
+        String path = bucketLocationRepository.findById(new LocationId(bucket.getId(), "disk2"))
+                .orElseThrow().getFilePath();
+        try (var archive = new ArchiveFactory().initFSFileArchive(ArchiveFactory.ArchiveImplementation.ZIP,
+                root.resolve("disk2").resolve(path).toFile())) {
+            assertThat(archive.getEntries()).containsExactly(context.archive.service.io.FilePathStrategy.entryName(media.getId()));
+            assertThat(archive.get(context.archive.service.io.FilePathStrategy.entryName(media.getId()))).isEqualTo(bytes);
+        } catch (java.io.IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void closeForArchiveSealsItsActiveBucket() {
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenReturn(List.of(disk2));
+        byte[] bytes = "archive-close".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media(bytes), bytes);
+
+        manager.closeForArchive(ARCHIVE_ID);
+
+        assertThat(bucketRepository.findById(bucket.getId())).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+    }
+
+    private static MediaEntity media(byte[] bytes) {
+        MediaEntity media = new MediaEntity();
+        media.setId(UUID.randomUUID());
+        media.setArchiveId(ARCHIVE_ID);
+        media.setLength((long) bytes.length);
+        return media;
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration
+    @EntityScan(basePackageClasses = MediaEntity.class)
+    @EnableJpaRepositories(basePackageClasses = MediaRepository.class)
+    static class JpaTestConfiguration {
+    }
+}
