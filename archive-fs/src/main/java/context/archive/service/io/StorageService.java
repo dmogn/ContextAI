@@ -14,9 +14,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.stream.Stream;
 
 public class StorageService {
+
+    private static final ConcurrentMap<Path, TargetLock> TARGET_LOCKS = new ConcurrentHashMap<>();
 
     @Getter
     private final Storage storage;
@@ -43,13 +47,20 @@ public class StorageService {
         Objects.requireNonNull(bytes, "bytes");
         String relativePath = FilePathStrategy.filePath(id, pathDepth);
         Path target = resolve(relativePath);
-        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-            throw new UncheckedIOException(new FileAlreadyExistsException(target.toString()));
-        }
         ensureCapacity(bytes.length);
-        createParentDirectories(target);
-        writeAtomically(target, bytes, false);
-        return relativePath;
+        TargetLock targetLock = acquireTargetLock(target);
+        try {
+            synchronized (targetLock.monitor) {
+                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                    throw new UncheckedIOException(new FileAlreadyExistsException(target.toString()));
+                }
+                createParentDirectories(target);
+                writeAtomically(target, bytes, false);
+            }
+            return relativePath;
+        } finally {
+            releaseTargetLock(target, targetLock);
+        }
     }
 
     public byte[] read(String relativePath) {
@@ -175,13 +186,9 @@ public class StorageService {
         try {
             temporary = Files.createTempFile(target.getParent(), target.getFileName() + ".tmp-", "");
             Files.write(temporary, bytes);
-            if (replace) {
-                moveReplacing(temporary, target);
-            } else {
-                Files.createLink(target, temporary);
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException("Cannot write " + target, e);
+            move(temporary, target, replace);
+        } catch (IOException | UnsupportedOperationException e) {
+            throw new UncheckedIOException("Cannot write " + target, asIOException(e));
         } finally {
             if (temporary != null) {
                 try {
@@ -193,15 +200,48 @@ public class StorageService {
         }
     }
 
-    private static void moveReplacing(Path source, Path target) throws IOException {
+    private static TargetLock acquireTargetLock(Path target) {
+        return TARGET_LOCKS.compute(target, (path, existing) -> {
+            TargetLock lock = existing == null ? new TargetLock() : existing;
+            lock.users++;
+            return lock;
+        });
+    }
+
+    private static void releaseTargetLock(Path target, TargetLock lock) {
+        TARGET_LOCKS.computeIfPresent(target, (path, current) -> {
+            if (current != lock) {
+                return current;
+            }
+            current.users--;
+            return current.users == 0 ? null : current;
+        });
+    }
+
+    private static void move(Path source, Path target, boolean replace) throws IOException {
         try {
-            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            if (replace) {
+                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+            }
         } catch (AtomicMoveNotSupportedException e) {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+            if (replace) {
+                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+            } else {
+                Files.move(source, target);
+            }
         }
     }
 
     private static IOException asIOException(Exception e) {
         return e instanceof IOException ioException ? ioException : new IOException(e);
+    }
+
+    private static final class TargetLock {
+
+        private final Object monitor = new Object();
+
+        private int users;
     }
 }

@@ -3,6 +3,7 @@ package context.archive.service.io;
 import context.archive.model.Storage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -26,6 +27,10 @@ import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 
 class StorageServiceTest {
 
@@ -41,6 +46,20 @@ class StorageServiceTest {
         assertThat(root.resolve(path)).exists();
         assertThat(path).isEqualTo(FilePathStrategy.filePath(id, 2));
         assertThat(Checksums.sha256(CONTENT)).hasSize(64);
+    }
+
+    @Test
+    void writeDoesNotPublishThroughHardLinks(@TempDir Path root) {
+        StorageService service = service(root, 1024L);
+        UUID id = UUID.randomUUID();
+
+        try (MockedStatic<Files> files = mockStatic(Files.class, CALLS_REAL_METHODS)) {
+            service.write(id, CONTENT);
+
+            files.verify(() -> Files.createLink(any(), any()), never());
+        }
+
+        assertThat(service.read(FilePathStrategy.filePath(id, 2))).isEqualTo(CONTENT);
     }
 
     @Test
