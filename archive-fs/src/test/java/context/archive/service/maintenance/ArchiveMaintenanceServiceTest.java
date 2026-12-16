@@ -371,6 +371,37 @@ class ArchiveMaintenanceServiceTest {
     }
 
     @Test
+    void sameThreadMaintenanceIsRejectedUntilBucketIteratorCloses() throws Exception {
+        Media media = Media.builder().type(MediaType.COMPLEX).build();
+        mediaService.saveContent(ARCHIVE_ID, media, CONTENT);
+        UUID bucketId = mediaRepository.findById(media.getId()).orElseThrow().getBucketId();
+        Iterator<Pair<Media, byte[]>> iterator = mediaService.mediaIteratorInNaturalOrder(
+                mediaService.getMediaChannel(media).orElseThrow());
+        BucketLocationEntity source = bucketLocationRepository
+                .findById(new LocationId(bucketId, "disk1")).orElseThrow();
+        disk1.getStorage().setMaxSize(Files.size(disk1.file(source.getFilePath()).toPath()));
+        try {
+            assertThatThrownBy(() -> maintenance.rewrite(ARCHIVE_ID))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("open bucket iterator");
+            assertThatThrownBy(() -> maintenance.rebalance(ARCHIVE_ID))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("open bucket iterator");
+            assertThat(logRepository.count()).isZero();
+            assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk3"))).isEmpty();
+
+            assertThat(iterator.next().getSecond()).isEqualTo(CONTENT);
+            ((Closeable) iterator).close();
+        } finally {
+            ((Closeable) iterator).close();
+        }
+
+        assertThat(maintenance.rewrite(ARCHIVE_ID).errors()).isEmpty();
+        assertThat(maintenance.rebalance(ARCHIVE_ID).errors()).isEmpty();
+        assertThat(logRepository.count()).isEqualTo(2);
+    }
+
+    @Test
     void rebalanceMovesWholeBucketReplica() throws IOException {
         UUID bucketId = UUID.randomUUID();
         BucketLocationEntity source = saveBucket(bucketId, UUID.randomUUID(), disk1, CONTENT,

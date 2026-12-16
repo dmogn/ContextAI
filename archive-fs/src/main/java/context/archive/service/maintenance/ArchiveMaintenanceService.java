@@ -96,6 +96,7 @@ public class ArchiveMaintenanceService {
 
     private MaintenanceReport execute(UUID archiveId, MaintenanceOperation operation,
                                       Consumer<ReportBuilder> action) {
+        archiveLockManager.rejectIfIteratorOwnedByCurrentThread(archiveId);
         return archiveLockManager.withArchiveLock(archiveId, () -> {
             UUID logId = maintenanceLogger.start(archiveId, operation);
             ReportBuilder result = new ReportBuilder();

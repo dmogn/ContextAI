@@ -298,7 +298,7 @@ public class FSMediaServiceImpl implements MediaService {
             throw new IllegalArgumentException("Bucket and bucket id cannot be null");
         }
         BucketEntity entity = bucketEntity(bucket.getId());
-        ArchiveLockManager.ArchiveLockHandle lock = archiveLockManager.lockArchive(entity.getArchiveId());
+        ArchiveLockManager.ArchiveLockHandle lock = archiveLockManager.lockArchiveForIterator(entity.getArchiveId());
         try {
             activeBucketManager.closeBucket(bucket.getId());
             List<IOException> failures = new ArrayList<>();

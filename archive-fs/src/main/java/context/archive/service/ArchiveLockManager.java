@@ -13,6 +13,7 @@ import java.util.function.Supplier;
 public class ArchiveLockManager {
 
     private final ConcurrentMap<UUID, ArchiveLock> locks = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, ConcurrentMap<Thread, Integer>> iteratorOwners = new ConcurrentHashMap<>();
 
     public <T> T withArchiveLock(UUID archiveId, Supplier<T> action) {
         Objects.requireNonNull(action, "action");
@@ -22,10 +23,39 @@ public class ArchiveLockManager {
     }
 
     public ArchiveLockHandle lockArchive(UUID archiveId) {
+        return lockArchive(archiveId, false);
+    }
+
+    public ArchiveLockHandle lockArchiveForIterator(UUID archiveId) {
+        return lockArchive(archiveId, true);
+    }
+
+    public void rejectIfIteratorOwnedByCurrentThread(UUID archiveId) {
+        Objects.requireNonNull(archiveId, "archiveId");
+        ConcurrentMap<Thread, Integer> owners = iteratorOwners.get(archiveId);
+        if (owners != null && owners.containsKey(Thread.currentThread())) {
+            throw new IllegalStateException("Maintenance cannot run for archive " + archiveId
+                    + " while the current thread owns an open bucket iterator; close the iterator first");
+        }
+    }
+
+    private ArchiveLockHandle lockArchive(UUID archiveId, boolean iterator) {
         Objects.requireNonNull(archiveId, "archiveId");
         ArchiveLock lock = acquire(archiveId);
         lock.mutex.lock();
-        return new ArchiveLockHandle(archiveId, lock);
+        if (iterator) {
+            iteratorOwners.computeIfAbsent(archiveId, ignored -> new ConcurrentHashMap<>())
+                    .merge(Thread.currentThread(), 1, Integer::sum);
+        }
+        return new ArchiveLockHandle(archiveId, lock, iterator);
+    }
+
+    private void releaseIterator(UUID archiveId) {
+        Thread owner = Thread.currentThread();
+        iteratorOwners.computeIfPresent(archiveId, (ignored, owners) -> {
+            owners.computeIfPresent(owner, (thread, count) -> count == 1 ? null : count - 1);
+            return owners.isEmpty() ? null : owners;
+        });
     }
 
     private ArchiveLock acquire(UUID archiveId) {
@@ -50,17 +80,22 @@ public class ArchiveLockManager {
 
         private final UUID archiveId;
         private final ArchiveLock lock;
+        private final boolean iterator;
         private boolean closed;
 
-        private ArchiveLockHandle(UUID archiveId, ArchiveLock lock) {
+        private ArchiveLockHandle(UUID archiveId, ArchiveLock lock, boolean iterator) {
             this.archiveId = archiveId;
             this.lock = lock;
+            this.iterator = iterator;
         }
 
         @Override
         public void close() {
             if (!closed) {
                 closed = true;
+                if (iterator) {
+                    releaseIterator(archiveId);
+                }
                 lock.mutex.unlock();
                 release(archiveId, lock);
             }

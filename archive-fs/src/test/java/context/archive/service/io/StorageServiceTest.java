@@ -7,9 +7,12 @@ import org.mockito.MockedStatic;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.CopyOption;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -19,6 +22,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -82,6 +86,35 @@ class StorageServiceTest {
 
         assertThat(service.read(path)).isEqualTo(OTHER_CONTENT);
         assertThat(service.size(path)).isEqualTo(OTHER_CONTENT.length);
+        assertThat(temporaryFiles(root)).isEmpty();
+    }
+
+    @Test
+    void replaceFallsBackWhenAtomicMoveIsUnsupported(@TempDir Path root) throws IOException {
+        StorageService service = service(root, 1024L);
+        String path = service.write(UUID.randomUUID(), CONTENT);
+        AtomicInteger atomicAttempts = new AtomicInteger();
+
+        try (MockedStatic<Files> files = mockStatic(Files.class, CALLS_REAL_METHODS)) {
+            files.when(() -> Files.move(any(Path.class), any(Path.class), any(CopyOption[].class)))
+                    .thenAnswer(invocation -> {
+                        boolean atomic = java.util.Arrays.stream(invocation.getArguments(), 2,
+                                        invocation.getArguments().length)
+                                .anyMatch(StandardCopyOption.ATOMIC_MOVE::equals);
+                        if (atomic) {
+                            atomicAttempts.incrementAndGet();
+                            throw new AtomicMoveNotSupportedException(
+                                    invocation.getArgument(0).toString(), invocation.getArgument(1).toString(),
+                                    "atomic move unsupported by test");
+                        }
+                        return invocation.callRealMethod();
+                    });
+
+            service.replace(path, OTHER_CONTENT);
+        }
+
+        assertThat(atomicAttempts).hasValue(1);
+        assertThat(service.read(path)).isEqualTo(OTHER_CONTENT);
         assertThat(temporaryFiles(root)).isEmpty();
     }
 

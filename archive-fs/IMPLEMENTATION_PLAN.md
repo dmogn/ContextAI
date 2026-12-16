@@ -15,6 +15,7 @@
 - Активный ZIP закрывается по size/count, `60s` idle, `15m` lifetime, перед чтением и shutdown.
 - Деградированная mirror-запись допустима только после хотя бы одной `AVAILABLE` реплики.
 - Схема создаётся Flyway; JPA использует `ddl-auto=none`; H2 запускается в PostgreSQL mode.
+- Создание и replacement/rewrite/recovery/repair/rebuild/rebalance используют полностью записанный temp-файл и сначала `ATOMIC_MOVE`; если файловая система его не поддерживает, разрешён fallback на обычный `Files.move`, поэтому строгая атомарность замены не гарантируется.
 - Публичная сигнатура: `void saveContent(UUID archiveId, Media media, byte[] bytes)`.
 - Новые зависимости только от модулей/библиотек, перечисленных в Task 1; новые комментарии не добавляются без необходимости.
 - Все тесты используют реальные временные директории и H2; файлы тестов не остаются в репозитории.
@@ -28,7 +29,7 @@
 - `archive-fs/config/` — properties и startup validation.
 - `archive-fs/model/` — JPA-модель и строковые enum состояний.
 - `archive-fs/repository/` — репозитории Media, Bucket, location, maintenance log.
-- `archive-fs/service/io/` — checksums, Storage registry и атомарный IO.
+- `archive-fs/service/io/` — checksums, Storage registry и temp-file IO с `ATOMIC_MOVE` и обычным fallback.
 - `archive-fs/service/bucket/` — активные ZIP, таймауты и recovery.
 - `archive-fs/service/` — Media/Archive API и maintenance.
 - `archive-fs/resources/db/migration/V1__archive_fs.sql` — полная исходная схема.
@@ -205,7 +206,7 @@ void registrySelectsStorageWithMostRemainingCapacity() {
 }
 ```
 
-Добавить тесты: атомарный `replace`, запрет `../`, неизменный файл при ошибке записи, `max-size`, tie round-robin и mirror выбор двух разных Storage.
+Добавить тесты: `replace` через temp-файл, fallback при `AtomicMoveNotSupportedException`, запрет `../`, неизменный файл при ошибке записи, `max-size`, tie round-robin и mirror выбор двух разных Storage.
 
 - [ ] **Step 2: Запустить IO tests и подтвердить FAIL**
 
@@ -224,7 +225,7 @@ public static String sha256(byte[] bytes) {
 }
 ```
 
-`write` создаёт родительские директории и `.tmp-<random>` рядом с целью, пишет через `Files.write`, перемещает с `ATOMIC_MOVE` и fallback без него. `resolve` нормализует путь и проверяет `startsWith(root)`. `remainingCapacity` возвращает минимум OS usable space и `max-size - managedBytes`; без `max-size` используется OS space. Реестр сортирует по убыванию capacity и использует `AtomicInteger` для равенства.
+`write` и `replace` создают родительские директории и `.tmp-<random>` рядом с целью, пишут через `Files.write`, перемещают с `ATOMIC_MOVE` и fallback без него. `resolve` нормализует путь и проверяет `startsWith(root)`. `remainingCapacity` возвращает минимум OS usable space и `max-size - managedBytes`; без `max-size` используется OS space. Реестр сортирует по убыванию capacity и использует `AtomicInteger` для равенства.
 
 - [ ] **Step 4: Запустить IO tests и подтвердить PASS**
 
@@ -399,7 +400,7 @@ Expected: FAIL из-за отсутствия scheduling/recovery.
 
 Внедрить `java.time.Clock`; сравнивать `now >= lastWriteAt + idle` и `now >= createdAt + maxLifetime`. Добавить `@Scheduled(fixedDelayString = "${context.archive.fs.bucket-close-check-interval:1s}")` и `@EnableScheduling`.
 
-Recovery читает `ZipArchiveInputStream` последовательно, копирует полностью прочитанные entries в temp `ZipArchiveOutputStream`, атомарно заменяет исходник и помечает bucket `SEALED`. Повреждённую реплику без валидного источника помечает `CORRUPT`; отсутствие всех валидных реплик вызывает `IllegalStateException`.
+Recovery читает `ZipArchiveInputStream` последовательно, копирует полностью прочитанные entries в temp `ZipArchiveOutputStream`, заменяет исходник через `ATOMIC_MOVE` или обычный fallback и помечает bucket `SEALED`. Повреждённую реплику без валидного источника помечает `CORRUPT`; отсутствие всех валидных реплик вызывает `IllegalStateException`.
 
 - [ ] **Step 4: Запустить tests и подтвердить PASS**
 
@@ -455,7 +456,7 @@ public record InventoryOptions(
 
 `MaintenanceReport` — immutable class/record со счётчиками `scanned`, `updated`, `deleted`, `repaired`, `skipped` и `List<MaintenanceError>`. Каждая операция выполняется под archive lock; перед ZIP operations вызывается `closeForArchive`. `MaintenanceLogger` создаёт `RUNNING` и отдельной транзакцией завершает `SUCCEEDED/FAILED`.
 
-Inventory различает managed UUID `.bin/.zip` и посторонние файлы. ZIP orphan entries удаляются атомарной пересборкой. Repair и rebalance сначала копируют и проверяют destination, затем меняют location; rewrite использует `StorageService.replace`. Rebalance вычисляет actual `Files.size` и завершается на target ratio 0.8 или при отсутствии целей.
+Inventory различает managed UUID `.bin/.zip` и посторонние файлы. ZIP orphan entries удаляются пересборкой во временный файл с `ATOMIC_MOVE` и обычным fallback. Repair и rebalance сначала копируют и проверяют destination, затем меняют location; rewrite использует `StorageService.replace` с тем же fallback. Rebalance вычисляет actual `Files.size` и завершается на target ratio 0.8 или при отсутствии целей.
 
 - [ ] **Step 4: Запустить maintenance tests и подтвердить PASS**
 
