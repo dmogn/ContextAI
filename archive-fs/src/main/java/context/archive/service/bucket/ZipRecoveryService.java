@@ -10,6 +10,7 @@ import context.archive.model.MediaEntity;
 import context.archive.repository.BucketLocationRepository;
 import context.archive.repository.BucketRepository;
 import context.archive.repository.MediaRepository;
+import context.archive.service.ArchiveLockManager;
 import context.archive.service.io.Checksums;
 import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageRegistry;
@@ -19,8 +20,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.stereotype.Component;
 
 import java.io.ByteArrayOutputStream;
@@ -47,7 +47,7 @@ import java.util.stream.Collectors;
 @Component
 @RequiredArgsConstructor
 @Slf4j
-public class ZipRecoveryService {
+public class ZipRecoveryService implements SmartInitializingSingleton {
 
     private final ArchiveConfig archiveConfig;
     private final BucketRepository bucketRepository;
@@ -55,14 +55,22 @@ public class ZipRecoveryService {
     private final MediaRepository mediaRepository;
     private final StorageRegistry storageRegistry;
     private final ActiveBucketManager activeBucketManager;
+    private final ArchiveLockManager archiveLockManager;
     private final Clock clock;
 
-    @EventListener(ApplicationReadyEvent.class)
+    @Override
+    public void afterSingletonsInstantiated() {
+        recoverActiveBuckets();
+    }
+
     public void recoverActiveBuckets() {
         for (BucketEntity bucket : bucketRepository.findByState(BucketState.ACTIVE)) {
-            if (!activeBucketManager.hasOpenStreams(bucket.getId())) {
-                recoverBucket(bucket);
-            }
+            archiveLockManager.withArchiveLock(bucket.getArchiveId(), () -> {
+                if (!activeBucketManager.hasOpenStreams(bucket.getId())) {
+                    recoverBucket(bucket);
+                }
+                return null;
+            });
         }
     }
 

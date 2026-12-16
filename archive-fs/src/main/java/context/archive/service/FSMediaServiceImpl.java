@@ -301,24 +301,11 @@ public class FSMediaServiceImpl implements MediaService {
         ArchiveLockManager.ArchiveLockHandle lock = archiveLockManager.lockArchiveForIterator(entity.getArchiveId());
         try {
             activeBucketManager.closeBucket(bucket.getId());
-            List<IOException> failures = new ArrayList<>();
-            for (BucketLocationEntity location : replicaManager.readBucketLocations(bucket.getId())) {
-                try {
-                    InputNaturalOrderIterator input = new ArchiveFactory().initInputNaturalOrderIterator(
-                            ArchiveFactory.ArchiveImplementation.ZIP, replicaManager.bucketFile(location));
-                    return new FSBucketNOIterator(bucket, mediaRepository, mediaMapper, input, lock);
-                } catch (UncheckedIOException | IllegalArgumentException e) {
-                    failures.add(e instanceof UncheckedIOException unchecked
-                            ? unchecked.getCause() : new IOException(e));
-                    replicaManager.markCorrupt(location);
-                }
-            }
-            IOException cause = failures.isEmpty()
-                    ? new IOException("No available ZIP replicas")
-                    : failures.get(0);
-            UncheckedIOException failure = new UncheckedIOException("Cannot iterate bucket " + bucket.getId(), cause);
-            failures.stream().skip(1).forEach(failure::addSuppressed);
-            throw failure;
+            return new FSBucketNOIterator(bucket, mediaRepository, mediaMapper,
+                    replicaManager.readBucketLocations(bucket.getId()),
+                    location -> new ArchiveFactory().initInputNaturalOrderIterator(
+                            ArchiveFactory.ArchiveImplementation.ZIP, replicaManager.bucketFile(location)),
+                    replicaManager::markCorrupt, archiveConfig.isVerifyChecksum(), lock);
         } catch (RuntimeException | Error e) {
             lock.close();
             throw e;

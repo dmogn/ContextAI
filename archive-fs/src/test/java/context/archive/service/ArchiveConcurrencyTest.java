@@ -212,7 +212,7 @@ class ArchiveConcurrencyTest {
         UUID bucketId = mediaRepository.findById(media.get(0).getId()).orElseThrow().getBucketId();
         assertThat(activeBucketManager.hasOpenStreams(bucketId)).isTrue();
         archiveConfig.setBucketIdleTimeout(Duration.ofNanos(1));
-        disk1.getStorage().setMaxSize(disk1.usedBytes());
+        disk1.getStorage().setMaxSize(disk1.usedBytes() + media.size() * (46L + 32L) + 22L);
 
         ExecutorService executor = Executors.newFixedThreadPool(4);
         Future<byte[]> read;

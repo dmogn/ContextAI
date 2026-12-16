@@ -92,6 +92,7 @@ import static org.mockito.Mockito.lenient;
 class ArchiveMaintenanceServiceTest {
 
     private static final UUID ARCHIVE_ID = UUID.fromString("11111111-2222-3333-4444-555555555555");
+    private static final UUID OTHER_ARCHIVE_ID = UUID.fromString("66666666-7777-8888-9999-000000000000");
     private static final byte[] CONTENT = "archive-content".getBytes(UTF_8);
     private static final byte[] ORPHAN = "orphan".getBytes(UTF_8);
     private static final byte[] KEEP = "keep".getBytes(UTF_8);
@@ -179,6 +180,28 @@ class ArchiveMaintenanceServiceTest {
             assertThat(log.getFinishedAt()).isNotNull();
             assertThat(log.getReport()).contains("deleted=2");
         });
+    }
+
+    @Test
+    void destructiveInventoryDoesNotScanAnotherArchiveRoot() throws IOException {
+        StorageService otherDisk = new StorageService(storage("other-disk", null), archiveConfig.getPathDepth());
+        ConfigArchive other = new ConfigArchive();
+        other.setId(OTHER_ARCHIVE_ID);
+        other.setName("other");
+        other.getStorages().add(otherDisk.getStorage());
+        archiveConfig.getArchives().add(other);
+        lenient().when(storageRegistry.storage(OTHER_ARCHIVE_ID, "other-disk")).thenReturn(otherDisk);
+        Path otherArchiveOrphan = otherDisk.getRoot().resolve(FilePathStrategy.entryName(UUID.randomUUID()) + ".bin");
+        Files.write(otherArchiveOrphan, ORPHAN);
+        Path ownOrphan = disk1.getRoot().resolve(FilePathStrategy.entryName(UUID.randomUUID()) + ".bin");
+        Files.write(ownOrphan, ORPHAN);
+
+        MaintenanceReport report = maintenance.inventory(ARCHIVE_ID,
+                new InventoryOptions(false, false, false, true, false));
+
+        assertThat(report.deleted()).isOne();
+        assertThat(ownOrphan).doesNotExist();
+        assertThat(otherArchiveOrphan).exists();
     }
 
     @Test
@@ -402,6 +425,31 @@ class ArchiveMaintenanceServiceTest {
     }
 
     @Test
+    void rebalanceSkipsFailedDestinationCapacityProbeAndReportsIt() {
+        UUID movedId = UUID.randomUUID();
+        saveFileMedia(movedId, CONTENT, disk1);
+        disk1.getStorage().setMaxSize((long) CONTENT.length);
+        disk2 = new StorageService(disk2.getStorage(), archiveConfig.getPathDepth()) {
+            @Override
+            public synchronized long remainingCapacity() {
+                throw new java.io.UncheckedIOException(new IOException("Injected capacity probe failure"));
+            }
+        };
+
+        MaintenanceReport report = maintenance.rebalance(ARCHIVE_ID);
+
+        assertThat(report.updated()).isOne();
+        assertThat(report.skipped()).isOne();
+        assertThat(report.errors()).singleElement().satisfies(error -> {
+            assertThat(error.objectId()).isEqualTo(movedId);
+            assertThat(error.storageName()).isEqualTo("disk2");
+            assertThat(error.message()).contains("capacity probe failure");
+        });
+        assertThat(mediaLocationRepository.findById(new LocationId(movedId, "disk3"))).isPresent();
+        assertThat(mediaLocationRepository.findById(new LocationId(movedId, "disk1"))).isEmpty();
+    }
+
+    @Test
     void rebalanceMovesWholeBucketReplica() throws IOException {
         UUID bucketId = UUID.randomUUID();
         BucketLocationEntity source = saveBucket(bucketId, UUID.randomUUID(), disk1, CONTENT,
@@ -422,6 +470,64 @@ class ArchiveMaintenanceServiceTest {
         try (ZipFile zip = new ZipFile(disk3.file(moved.getFilePath()))) {
             assertThat(zip.size()).isEqualTo(2);
         }
+    }
+
+    @Test
+    void inventoryAdoptsStandaloneActualPathAndDeletesOnlyDeterministicDuplicate() throws IOException {
+        UUID mediaId = UUID.randomUUID();
+        saveFileMedia(mediaId, CONTENT, disk1);
+        MediaLocationEntity location = mediaLocationRepository
+                .findById(new LocationId(mediaId, "disk1")).orElseThrow();
+        Path stale = disk1.file(location.getFilePath()).toPath();
+        String fileName = FilePathStrategy.entryName(mediaId) + ".bin";
+        Path selected = disk1.getRoot().resolve("restored/a").resolve(fileName);
+        Path duplicate = disk1.getRoot().resolve("restored/z").resolve(fileName);
+        Files.createDirectories(selected.getParent());
+        Files.createDirectories(duplicate.getParent());
+        Files.move(stale, duplicate);
+        Files.copy(duplicate, selected);
+        location.setState(LocationState.MISSING);
+        mediaLocationRepository.saveAndFlush(location);
+
+        MaintenanceReport report = maintenance.inventory(ARCHIVE_ID,
+                new InventoryOptions(false, false, true, true, false));
+
+        MediaLocationEntity restored = mediaLocationRepository
+                .findById(new LocationId(mediaId, "disk1")).orElseThrow();
+        assertThat(restored.getFilePath()).isEqualTo(disk1.getRoot().relativize(selected).toString()
+                .replace('\\', '/'));
+        assertThat(restored.getState()).isEqualTo(LocationState.AVAILABLE);
+        assertThat(selected).exists();
+        assertThat(duplicate).doesNotExist();
+        assertThat(report.deleted()).isOne();
+        assertThat(mediaService.getContent(mediaId)).isEqualTo(CONTENT);
+    }
+
+    @Test
+    void inventoryRecreatesBucketLocationAtActualPathWithoutDeletingIt() throws IOException {
+        UUID bucketId = UUID.randomUUID();
+        UUID mediaId = UUID.randomUUID();
+        BucketLocationEntity staleLocation = saveBucket(bucketId, mediaId, disk1, CONTENT,
+                UUID.randomUUID(), ORPHAN);
+        Path stale = disk1.file(staleLocation.getFilePath()).toPath();
+        Path actual = disk1.getRoot().resolve("restored/buckets")
+                .resolve(FilePathStrategy.entryName(bucketId) + ".zip");
+        Files.createDirectories(actual.getParent());
+        Files.move(stale, actual);
+        bucketLocationRepository.delete(staleLocation);
+        bucketLocationRepository.flush();
+
+        MaintenanceReport report = maintenance.inventory(ARCHIVE_ID,
+                new InventoryOptions(true, false, true, true, false));
+
+        BucketLocationEntity restored = bucketLocationRepository
+                .findById(new LocationId(bucketId, "disk1")).orElseThrow();
+        assertThat(restored.getFilePath()).isEqualTo(disk1.getRoot().relativize(actual).toString()
+                .replace('\\', '/'));
+        assertThat(restored.getState()).isEqualTo(LocationState.AVAILABLE);
+        assertThat(actual).exists();
+        assertThat(report.deleted()).isZero();
+        assertThat(zipEntries(restored)).containsExactly(FilePathStrategy.entryName(mediaId));
     }
 
     @Test

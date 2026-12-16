@@ -14,6 +14,7 @@ import context.archive.model.StorageMode;
 import context.archive.repository.BucketLocationRepository;
 import context.archive.repository.BucketRepository;
 import context.archive.repository.MediaRepository;
+import context.archive.service.ArchiveLockManager;
 import context.archive.service.io.Checksums;
 import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageRegistry;
@@ -30,6 +31,7 @@ import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.boot.persistence.autoconfigure.EntityScan;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
@@ -37,6 +39,7 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -56,6 +59,9 @@ import java.util.UUID;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @DataJpaTest
@@ -66,7 +72,8 @@ import static org.mockito.Mockito.when;
         "spring.datasource.url=jdbc:h2:mem:zip_recovery;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1"
 })
 @ContextConfiguration(classes = ZipRecoveryServiceTest.JpaTestConfiguration.class)
-@Import({ArchiveConfig.class, ZipRecoveryService.class, ZipRecoveryServiceTest.ClockConfiguration.class})
+@Import({ArchiveConfig.class, ArchiveLockManager.class, ZipRecoveryService.class,
+        ZipRecoveryServiceTest.ClockConfiguration.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class ZipRecoveryServiceTest {
 
@@ -94,6 +101,9 @@ class ZipRecoveryServiceTest {
 
     @MockitoBean
     private StorageRegistry storageRegistry;
+
+    @MockitoSpyBean
+    private ArchiveLockManager archiveLockManager;
 
     @MockitoBean
     private ActiveBucketManager activeBucketManager;
@@ -228,6 +238,22 @@ class ZipRecoveryServiceTest {
 
         assertThat(locationState(location)).isEqualTo(LocationState.CORRUPT);
         assertThat(zipEntries(path(location))).containsOnlyKeys(unknown);
+    }
+
+    @Test
+    void recoveryUsesPreReadySingletonLifecycle() {
+        assertThat(SmartInitializingSingleton.class.isAssignableFrom(ZipRecoveryService.class)).isTrue();
+    }
+
+    @Test
+    void recoveryLocksEachBucketArchive() throws IOException {
+        BucketEntity bucket = activeBucket();
+        BucketLocationEntity location = location(bucket, disk1);
+        writeZip(path(location), Map.of());
+
+        recovery.recoverActiveBuckets();
+
+        verify(archiveLockManager).withArchiveLock(eq(ARCHIVE_ID), any());
     }
 
     @Test

@@ -2,6 +2,7 @@ package context.archive.service.io;
 
 import context.archive.config.ArchiveConfig;
 import context.archive.config.ConfigArchive;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -15,6 +16,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @Component
+@Slf4j
 public class StorageRegistry {
 
     private final Map<UUID, List<StorageService>> storages;
@@ -47,12 +49,26 @@ public class StorageRegistry {
         if (bytes < 0) {
             throw new IllegalArgumentException("bytes must not be negative");
         }
-        List<CapacityCandidate> candidates = archiveStorages(archiveId).stream()
-                .map(storage -> new CapacityCandidate(storage, storage.remainingCapacity()))
-                .filter(candidate -> candidate.remainingCapacity() >= bytes)
-                .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
+        List<CapacityCandidate> candidates = new ArrayList<>();
+        List<RuntimeException> probeFailures = new ArrayList<>();
+        for (StorageService storage : archiveStorages(archiveId)) {
+            try {
+                long remainingCapacity = storage.remainingCapacity();
+                if (remainingCapacity >= bytes) {
+                    candidates.add(new CapacityCandidate(storage, remainingCapacity));
+                }
+            } catch (RuntimeException e) {
+                probeFailures.add(e);
+                log.warn("Cannot calculate remaining capacity of storage {} for archive {}; skipping write candidate",
+                        storage.getStorage().getName(), archiveId, e);
+            }
+        }
         if (candidates.isEmpty()) {
-            throw new IllegalStateException("No storage with enough capacity for archive " + archiveId);
+            IllegalStateException failure = new IllegalStateException("No storage with enough capacity for archive "
+                    + archiveId + "; capacity probe failures: " + probeFailures.stream()
+                    .map(e -> e.getMessage()).toList());
+            probeFailures.forEach(failure::addSuppressed);
+            throw failure;
         }
 
         candidates.sort(Comparator.comparingLong(CapacityCandidate::remainingCapacity).reversed());

@@ -51,9 +51,13 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
@@ -64,6 +68,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -115,6 +122,8 @@ class FSMediaServiceImplTest {
     private ActiveBucketManager activeBucketManager;
     @Autowired
     private FSMediaServiceImpl service;
+    @Autowired
+    private ReplicaManager replicaManager;
 
     @MockitoBean
     private StorageRegistry storageRegistry;
@@ -442,6 +451,60 @@ class FSMediaServiceImplTest {
     }
 
     @Test
+    void iteratorChecksumFailureFallsBackWithoutDuplicatesAndMarksReplicaCorrupt() throws IOException {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        activeBucketManager.closeBucket(bucketId);
+        BucketLocationEntity failing = replicaManager.readBucketLocations(bucketId).get(1);
+        corruptZipEntry(failing, second.getId());
+        Bucket bucket = service.getBucketMetadata(bucketId).orElseThrow();
+
+        Iterator<org.springframework.data.util.Pair<Media, byte[]>> iterator =
+                service.mediaIteratorInNaturalOrder(bucket);
+        List<Media> iterated = new ArrayList<>();
+        iterator.forEachRemaining(pair -> iterated.add(pair.getFirst()));
+
+        assertThat(iterated).extracting(Media::getId).containsExactly(first.getId(), second.getId());
+        assertThat(iterator.hasNext()).isFalse();
+        assertThatThrownBy(iterator::next).isInstanceOf(NoSuchElementException.class);
+        assertThat(bucketLocationRepository.findById(failing.getId())).get()
+                .extracting(BucketLocationEntity::getState).isEqualTo(LocationState.CORRUPT);
+    }
+
+    @Test
+    void iteratorMidStreamIoFailureResumesAtNextPhysicalEntryOnHealthyReplica() throws IOException {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        Media third = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+        service.saveContent(ARCHIVE_ID, third, CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        activeBucketManager.closeBucket(bucketId);
+        BucketLocationEntity failing = replicaManager.readBucketLocations(bucketId).get(1);
+        Path failingPath = storageRegistry.storage(ARCHIVE_ID, failing.getId().getStorageName())
+                .file(failing.getFilePath()).toPath();
+        Bucket bucket = service.getBucketMetadata(bucketId).orElseThrow();
+        Iterator<org.springframework.data.util.Pair<Media, byte[]>> iterator =
+                service.mediaIteratorInNaturalOrder(bucket);
+
+        assertThat(iterator.next().getFirst().getId()).isEqualTo(first.getId());
+        Files.write(failingPath, new byte[]{0});
+        List<Media> remaining = new ArrayList<>();
+        iterator.forEachRemaining(pair -> remaining.add(pair.getFirst()));
+
+        assertThat(remaining).extracting(Media::getId).containsExactly(second.getId(), third.getId());
+        assertThat(iterator.hasNext()).isFalse();
+        assertThat(bucketLocationRepository.findById(failing.getId())).get()
+                .extracting(BucketLocationEntity::getState).isEqualTo(LocationState.CORRUPT);
+    }
+
+    @Test
     void closesZipAtCountLimitAndStartsNextBucket() {
         archiveConfig.setCountLimitForArchive(2);
         Media first = Media.builder().type(MediaType.COMPLEX).build();
@@ -727,6 +790,85 @@ class FSMediaServiceImplTest {
         assertThatIllegalStateException()
                 .isThrownBy(() -> new FSBucketNOIterator(bucket, failingRepository, new MediaMapper(), input));
         assertThat(closes).hasValue(1);
+    }
+
+    @Test
+    void iteratorExhaustionClosesInputAndReleasesIteratorArchiveLock() {
+        MediaRepository emptyRepository = org.mockito.Mockito.mock(MediaRepository.class);
+        when(emptyRepository.findByBucketIdOrderById(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
+        AtomicInteger closes = new AtomicInteger();
+        InputNaturalOrderIterator input = new InputNaturalOrderIterator() {
+            @Override
+            public Optional<org.springframework.data.util.Pair<String, byte[]>> next() {
+                return Optional.empty();
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+            }
+        };
+        ArchiveLockManager locks = new ArchiveLockManager();
+        FSBucketNOIterator iterator = new FSBucketNOIterator(
+                Bucket.builder().id(UUID.randomUUID()).build(), emptyRepository, new MediaMapper(), input,
+                locks.lockArchiveForIterator(ARCHIVE_ID));
+
+        assertThat(iterator.hasNext()).isFalse();
+        assertThat(closes).hasValue(1);
+        assertThatCode(() -> locks.rejectIfIteratorOwnedByCurrentThread(ARCHIVE_ID)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void iteratorFailureClosesInputAndReleasesIteratorArchiveLock() {
+        MediaRepository emptyRepository = org.mockito.Mockito.mock(MediaRepository.class);
+        when(emptyRepository.findByBucketIdOrderById(org.mockito.ArgumentMatchers.any())).thenReturn(List.of());
+        AtomicInteger closes = new AtomicInteger();
+        InputNaturalOrderIterator input = new InputNaturalOrderIterator() {
+            @Override
+            public Optional<org.springframework.data.util.Pair<String, byte[]>> next() {
+                throw new UncheckedIOException(new IOException("Injected input failure"));
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+            }
+        };
+        ArchiveLockManager locks = new ArchiveLockManager();
+        FSBucketNOIterator iterator = new FSBucketNOIterator(
+                Bucket.builder().id(UUID.randomUUID()).build(), emptyRepository, new MediaMapper(), input,
+                locks.lockArchiveForIterator(ARCHIVE_ID));
+
+        assertThatThrownBy(iterator::hasNext).isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(IOException.class);
+        assertThat(closes).hasValue(1);
+        assertThatCode(() -> locks.rejectIfIteratorOwnedByCurrentThread(ARCHIVE_ID)).doesNotThrowAnyException();
+    }
+
+    private void corruptZipEntry(BucketLocationEntity location, UUID mediaId) throws IOException {
+        Path path = storageRegistry.storage(ARCHIVE_ID, location.getId().getStorageName())
+                .file(location.getFilePath()).toPath();
+        Map<String, byte[]> entries = new LinkedHashMap<>();
+        try (ZipFile zip = new ZipFile(path.toFile())) {
+            var enumeration = zip.entries();
+            while (enumeration.hasMoreElements()) {
+                ZipEntry entry = enumeration.nextElement();
+                try (var input = zip.getInputStream(entry)) {
+                    entries.put(entry.getName(), input.readAllBytes());
+                }
+            }
+        }
+        entries.put(FilePathStrategy.entryName(mediaId), "corrupted".getBytes(UTF_8));
+        Path temporary = Files.createTempFile(path.getParent(), "corrupt-", ".zip");
+        try (OutputStream file = Files.newOutputStream(temporary);
+             ZipOutputStream zip = new ZipOutputStream(file)) {
+            for (Map.Entry<String, byte[]> entry : entries.entrySet()) {
+                zip.putNextEntry(new ZipEntry(entry.getKey()));
+                zip.write(entry.getValue());
+                zip.closeEntry();
+            }
+        }
+        Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
     }
 
     @Test

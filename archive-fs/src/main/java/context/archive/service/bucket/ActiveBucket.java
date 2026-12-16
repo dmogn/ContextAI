@@ -68,6 +68,10 @@ final class ActiveBucket {
                 stream.write(bytes);
                 stream.closeArchiveEntry();
                 stream.flush();
+                StorageService storage = storages.get(storageName);
+                if (storage.remainingCapacity() < ZipCapacity.finalizationOverhead(bucket.getMediaCount() + 1)) {
+                    throw new IOException("ZIP finalization overhead exceeds remaining capacity on " + storageName);
+                }
                 appended++;
             } catch (IOException | RuntimeException e) {
                 IOException failure = asIOException(e);
@@ -85,9 +89,10 @@ final class ActiveBucket {
     }
 
     synchronized boolean hasCapacity(long bytes) {
+        long reservation = ZipCapacity.admissionReservation(bucket.getMediaCount(), bytes);
         for (String storageName : new ArrayList<>(streams.keySet())) {
             try {
-                if (storages.get(storageName).remainingCapacity() < bytes) {
+                if (storages.get(storageName).remainingCapacity() < reservation) {
                     return false;
                 }
             } catch (RuntimeException e) {
@@ -109,6 +114,7 @@ final class ActiveBucket {
         for (String storageName : new ArrayList<>(streams.keySet())) {
             try {
                 streams.get(storageName).close();
+                verifyActualCapacity(storages.get(storageName));
             } catch (IOException | RuntimeException e) {
                 failures.add(asIOException(e));
                 locations.get(storageName).setState(LocationState.MISSING);
@@ -167,6 +173,13 @@ final class ActiveBucket {
 
     private boolean isAvailable(BucketLocationEntity location) {
         return location.getState() == LocationState.AVAILABLE;
+    }
+
+    private void verifyActualCapacity(StorageService storage) throws IOException {
+        Long maxSize = storage.getStorage().getMaxSize();
+        if (maxSize != null && storage.usedBytes() > maxSize) {
+            throw new IOException("Closed ZIP exceeds max-size on storage " + storage.getStorage().getName());
+        }
     }
 
     private BucketLocationEntity location(BucketEntity bucket, String storageName, int pathDepth) {

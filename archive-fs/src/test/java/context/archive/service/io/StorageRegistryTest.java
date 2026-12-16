@@ -5,7 +5,9 @@ import context.archive.config.ConfigArchive;
 import context.archive.model.Storage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.UUID;
 
@@ -77,6 +79,28 @@ class StorageRegistryTest {
     }
 
     @Test
+    void selectionSkipsCapacityProbeFailureWhenHealthyStorageRemains(@TempDir Path root) throws IOException {
+        StorageRegistry registry = registry(root, 1000L, 1000L);
+        breakCapacityProbe(registry.storage(ARCHIVE_ID, "disk1"));
+
+        assertThat(registry.selectWriteStorages(ARCHIVE_ID, 2, 100))
+                .containsExactly(registry.storage(ARCHIVE_ID, "disk2"));
+    }
+
+    @Test
+    void selectionAggregatesCapacityProbeFailuresWhenNoCandidatesRemain(@TempDir Path root) throws IOException {
+        StorageRegistry registry = registry(root, 1000L, 1000L);
+        breakCapacityProbe(registry.storage(ARCHIVE_ID, "disk1"));
+        breakCapacityProbe(registry.storage(ARCHIVE_ID, "disk2"));
+
+        assertThatIllegalStateException()
+                .isThrownBy(() -> registry.selectWriteStorages(ARCHIVE_ID, 1, 100))
+                .withMessageContaining("disk1")
+                .withMessageContaining("disk2")
+                .satisfies(failure -> assertThat(failure.getSuppressed()).hasSize(2));
+    }
+
+    @Test
     void rejectsUnknownArchiveStorageAndInvalidSelectionArguments(@TempDir Path root) {
         StorageRegistry registry = registry(root, 1000L, 1000L);
 
@@ -88,6 +112,10 @@ class StorageRegistryTest {
                 .isThrownBy(() -> registry.selectWriteStorages(ARCHIVE_ID, 0, 100));
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> registry.selectWriteStorages(ARCHIVE_ID, 1, -1));
+    }
+
+    private static void breakCapacityProbe(StorageService storage) {
+        ReflectionTestUtils.setField(storage, "root", storage.getRoot().resolve("missing"));
     }
 
     private static StorageRegistry registry(Path root, Long firstMaxSize, Long secondMaxSize) {

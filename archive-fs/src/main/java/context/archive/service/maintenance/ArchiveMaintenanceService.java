@@ -127,15 +127,16 @@ public class ArchiveMaintenanceService {
         }
         Map<UUID, BucketEntity> buckets = new HashMap<>();
         bucketRepository.findByArchiveIdOrderById(archiveId).forEach(bucket -> buckets.put(bucket.getId(), bucket));
-        List<MediaLocationEntity> mediaLocations = mediaLocationRepository.findAll().stream()
+        List<MediaLocationEntity> mediaLocations = new ArrayList<>(mediaLocationRepository.findAll().stream()
                 .filter(location -> location.getArchiveId().equals(archiveId))
                 .sorted(Comparator.comparing(location -> location.getId().getObjectId()))
-                .toList();
-        List<BucketLocationEntity> bucketLocations = bucketLocationRepository.findAll().stream()
+                .toList());
+        List<BucketLocationEntity> bucketLocations = new ArrayList<>(bucketLocationRepository.findAll().stream()
                 .filter(location -> location.getArchiveId().equals(archiveId))
                 .sorted(Comparator.comparing(location -> location.getId().getObjectId()))
-                .toList();
+                .toList());
 
+        actualizeInventoryPaths(archiveId, fileMedia, buckets, mediaLocations, bucketLocations, result);
         for (MediaLocationEntity location : mediaLocations) {
             inspectMediaLocation(fileMedia.get(location.getId().getObjectId()), location, options, result);
         }
@@ -160,6 +161,96 @@ public class ArchiveMaintenanceService {
         }
     }
 
+    private void actualizeInventoryPaths(UUID archiveId, Map<UUID, MediaEntity> fileMedia,
+                                         Map<UUID, BucketEntity> buckets,
+                                         List<MediaLocationEntity> mediaLocations,
+                                         List<BucketLocationEntity> bucketLocations, ReportBuilder result) {
+        Map<LocationId, MediaLocationEntity> mediaById = new HashMap<>();
+        mediaLocations.forEach(location -> mediaById.put(location.getId(), location));
+        Map<LocationId, BucketLocationEntity> bucketsById = new HashMap<>();
+        bucketLocations.forEach(location -> bucketsById.put(location.getId(), location));
+        for (Storage configured : archive(archiveId).getStorages()) {
+            StorageService storage = storageRegistry.storage(archiveId, configured.getName());
+            Map<UUID, List<Path>> standalonePaths = new HashMap<>();
+            Map<UUID, List<Path>> zipPaths = new HashMap<>();
+            try (Stream<Path> paths = Files.walk(storage.getRoot())) {
+                paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                        .sorted()
+                        .forEach(path -> {
+                            ManagedName managed = managedName(path.getFileName().toString());
+                            if (managed == null || managed.temporary()) {
+                                return;
+                            }
+                            String fileName = path.getFileName().toString();
+                            if (fileName.endsWith(".bin") && fileMedia.containsKey(managed.id())) {
+                                standalonePaths.computeIfAbsent(managed.id(), ignored -> new ArrayList<>()).add(path);
+                            } else if (fileName.endsWith(".zip") && buckets.containsKey(managed.id())) {
+                                zipPaths.computeIfAbsent(managed.id(), ignored -> new ArrayList<>()).add(path);
+                            }
+                        });
+            } catch (IOException e) {
+                result.error(null, configured.getName(), e);
+            }
+            standalonePaths.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+                String storageName = configured.getName();
+                LocationId id = new LocationId(entry.getKey(), storageName);
+                MediaLocationEntity location = mediaById.computeIfAbsent(id, ignored -> {
+                    MediaLocationEntity created = new MediaLocationEntity();
+                    created.setId(id);
+                    created.setArchiveId(archiveId);
+                    created.setState(LocationState.MISSING);
+                    created.setLastCheckedAt(LocalDateTime.now(clock));
+                    mediaLocations.add(created);
+                    return created;
+                });
+                Path selected = selectActualPath(storage, entry.getValue(), location.getFilePath());
+                String actualPath = relativePath(storage, selected);
+                if (!actualPath.equals(location.getFilePath())) {
+                    location.setFilePath(actualPath);
+                    result.updated++;
+                }
+                location.setLastCheckedAt(LocalDateTime.now(clock));
+                mediaLocationRepository.save(location);
+            });
+            zipPaths.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+                String storageName = configured.getName();
+                LocationId id = new LocationId(entry.getKey(), storageName);
+                BucketLocationEntity location = bucketsById.computeIfAbsent(id, ignored -> {
+                    BucketLocationEntity created = new BucketLocationEntity();
+                    created.setId(id);
+                    created.setArchiveId(archiveId);
+                    created.setState(LocationState.MISSING);
+                    created.setLastCheckedAt(LocalDateTime.now(clock));
+                    bucketLocations.add(created);
+                    return created;
+                });
+                Path selected = selectActualPath(storage, entry.getValue(), location.getFilePath());
+                String actualPath = relativePath(storage, selected);
+                if (!actualPath.equals(location.getFilePath())) {
+                    location.setFilePath(actualPath);
+                    result.updated++;
+                }
+                location.setLastCheckedAt(LocalDateTime.now(clock));
+                bucketLocationRepository.save(location);
+            });
+        }
+    }
+
+    private static Path selectActualPath(StorageService storage, List<Path> candidates, String storedPath) {
+        if (storedPath != null) {
+            for (Path candidate : candidates) {
+                if (relativePath(storage, candidate).equals(storedPath)) {
+                    return candidate;
+                }
+            }
+        }
+        return candidates.get(0);
+    }
+
+    private static String relativePath(StorageService storage, Path path) {
+        return storage.getRoot().relativize(path.toAbsolutePath().normalize()).toString().replace('\\', '/');
+    }
+
     private void inspectMediaLocation(MediaEntity media, MediaLocationEntity location,
                                       InventoryOptions options, ReportBuilder result) {
         result.scanned++;
@@ -179,7 +270,7 @@ public class ArchiveMaintenanceService {
             return;
         }
         if (!options.verifyContent() && !options.verifyChecksums()) {
-            touchMediaLocation(location);
+            updateMediaLocation(location, LocationState.AVAILABLE, result);
             return;
         }
         try {
@@ -216,7 +307,7 @@ public class ArchiveMaintenanceService {
         }
         boolean inspect = options.openArchives() || options.verifyContent() || options.verifyChecksums();
         if (!inspect) {
-            touchBucketLocation(location);
+            updateBucketLocation(location, LocationState.AVAILABLE, result);
             return;
         }
         try {
@@ -539,7 +630,7 @@ public class ArchiveMaintenanceService {
             Path sourcePath = sourceStorage.file(source.getFilePath()).toPath();
             long size = Files.size(sourcePath);
             StorageService destination = destination(archiveId, sourceName, source.getId().getObjectId(),
-                    size, mediaLocations, bucketLocations);
+                    size, mediaLocations, bucketLocations, result);
             if (destination == null) {
                 result.skipped++;
                 return new MoveOutcome(false, false);
@@ -581,7 +672,7 @@ public class ArchiveMaintenanceService {
             Path sourcePath = sourceStorage.file(source.getFilePath()).toPath();
             long size = Files.size(sourcePath);
             StorageService destination = destination(archiveId, sourceName, bucketId, size,
-                    mediaLocations, bucketLocations);
+                    mediaLocations, bucketLocations, result);
             if (destination == null) {
                 result.skipped++;
                 return new MoveOutcome(false, false);
@@ -609,7 +700,7 @@ public class ArchiveMaintenanceService {
 
     private StorageService destination(UUID archiveId, String sourceName, UUID objectId, long size,
                                        List<MediaLocationEntity> mediaLocations,
-                                       List<BucketLocationEntity> bucketLocations) {
+                                       List<BucketLocationEntity> bucketLocations, ReportBuilder result) {
         Set<String> occupied = new HashSet<>();
         occupied.add(sourceName);
         mediaLocations.stream().filter(location -> location.getId().getObjectId().equals(objectId))
@@ -621,8 +712,13 @@ public class ArchiveMaintenanceService {
                 continue;
             }
             StorageService storage = storageRegistry.storage(archiveId, candidate.getName());
-            if (storage.remainingCapacity() >= size) {
-                return storage;
+            try {
+                if (storage.remainingCapacity() >= size) {
+                    return storage;
+                }
+            } catch (RuntimeException e) {
+                result.skipped++;
+                result.error(objectId, candidate.getName(), e);
             }
         }
         return null;

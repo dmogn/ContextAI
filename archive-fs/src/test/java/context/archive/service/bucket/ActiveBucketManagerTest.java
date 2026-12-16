@@ -37,6 +37,9 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.FilterOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -131,6 +134,46 @@ class ActiveBucketManagerTest {
                 .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
         assertThat(secondBucket.getState()).isEqualTo(BucketState.ACTIVE);
         manager.closeAll();
+    }
+
+    @Test
+    void rejectsZipWhenRemainingAllowanceEqualsRawIncompressibleBytes() {
+        byte[] content = new byte[4096];
+        new java.util.Random(42).nextBytes(content);
+        disk1 = new StorageService(new Storage("disk1", root.resolve("disk1").toString(),
+                (long) content.length), 2);
+        archiveConfig.getArchives().get(0).getStorages().add(disk1.getStorage());
+        StorageRegistry realRegistry = new StorageRegistry(archiveConfig);
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenAnswer(invocation -> realRegistry.selectWriteStorages(
+                        invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2)));
+
+        assertThatThrownBy(() -> manager.append(ARCHIVE_ID, media(content), content))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("enough capacity");
+
+        assertThat(disk1.usedBytes()).isZero();
+    }
+
+    @Test
+    void closesIncompressibleZipWithinReservedCapacity() {
+        byte[] content = new byte[4096];
+        new java.util.Random(43).nextBytes(content);
+        disk1 = new StorageService(new Storage("disk1", root.resolve("disk1").toString(),
+                content.length + 1024L), 2);
+        archiveConfig.getArchives().get(0).getStorages().add(disk1.getStorage());
+        StorageRegistry realRegistry = new StorageRegistry(archiveConfig);
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenAnswer(invocation -> realRegistry.selectWriteStorages(
+                        invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2)));
+
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media(content), content);
+        manager.closeBucket(bucket.getId());
+
+        BucketLocationEntity location = bucketLocationRepository
+                .findById(new LocationId(bucket.getId(), "disk1")).orElseThrow();
+        assertThat(location.getState()).isEqualTo(LocationState.AVAILABLE);
+        assertThat(disk1.size(location.getFilePath())).isLessThanOrEqualTo(disk1.getStorage().getMaxSize());
     }
 
     @Test
@@ -260,6 +303,34 @@ class ActiveBucketManagerTest {
                 .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
     }
 
+    @Test
+    void allReplicaCloseFailureRetainsBucketForSuccessfulRetry() {
+        archiveConfig.getArchives().get(0).setMirroringEnabled(true);
+        CloseFailingStorage first = new CloseFailingStorage("close-disk1");
+        CloseFailingStorage second = new CloseFailingStorage("close-disk2");
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(2), anyLong()))
+                .thenReturn(List.of(first, second));
+        byte[] content = "retry-close".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media(content), content);
+
+        assertThatThrownBy(() -> manager.closeBucket(bucket.getId()))
+                .isInstanceOf(java.io.UncheckedIOException.class);
+
+        assertThat(manager.hasOpenStreams(bucket.getId())).isTrue();
+        assertThat(bucketRepository.findById(bucket.getId())).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.ACTIVE);
+
+        first.failClose = false;
+        second.failClose = false;
+        manager.closeBucket(bucket.getId());
+
+        assertThat(manager.hasOpenStreams(bucket.getId())).isFalse();
+        assertThat(bucketRepository.findById(bucket.getId())).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+        assertThat(bucketLocationRepository.findByIdObjectIdOrderByIdStorageNameAsc(bucket.getId()))
+                .allSatisfy(location -> assertThat(location.getState()).isEqualTo(LocationState.MISSING));
+    }
+
     private static MediaEntity media(byte[] bytes) {
         return media(ARCHIVE_ID, bytes);
     }
@@ -270,6 +341,29 @@ class ActiveBucketManagerTest {
         media.setArchiveId(archiveId);
         media.setLength((long) bytes.length);
         return media;
+    }
+
+    private final class CloseFailingStorage extends StorageService {
+
+        private volatile boolean failClose = true;
+
+        private CloseFailingStorage(String name) {
+            super(new Storage(name, root.resolve(name).toString(), 10_000L), 2);
+        }
+
+        @Override
+        public OutputStream openArchiveOutputStream(UUID id) {
+            OutputStream output = super.openArchiveOutputStream(id);
+            return new FilterOutputStream(output) {
+                @Override
+                public void close() throws IOException {
+                    super.close();
+                    if (failClose) {
+                        throw new IOException("Injected close failure");
+                    }
+                }
+            };
+        }
     }
 
     @TestConfiguration

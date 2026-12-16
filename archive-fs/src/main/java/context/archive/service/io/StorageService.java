@@ -197,6 +197,9 @@ public class StorageService {
     }
 
     private long managedBytes() throws IOException {
+        if (Files.notExists(root, LinkOption.NOFOLLOW_LINKS)) {
+            return 0;
+        }
         try (Stream<Path> paths = Files.walk(root)) {
             return paths
                     .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))

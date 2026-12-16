@@ -5,9 +5,12 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -62,6 +65,7 @@ public class ArchiveConfigValidator implements InitializingBean {
 
         Set<UUID> archiveIds = new HashSet<>();
         Set<String> archiveNames = new HashSet<>();
+        List<StorageRoot> storageRoots = new ArrayList<>();
         for (ConfigArchive archive : archives) {
             if (archive == null) {
                 throw new IllegalArgumentException("archives must not contain null");
@@ -79,6 +83,19 @@ public class ArchiveConfigValidator implements InitializingBean {
                 throw new IllegalArgumentException("archives.name must be unique: " + archive.getName());
             }
             validateStorages(archive);
+            for (Storage storage : archive.getStorages()) {
+                StorageRoot candidate = new StorageRoot(archive.getId(), storage.getName(),
+                        normalizePath(storage.getPath()));
+                for (StorageRoot existing : storageRoots) {
+                    if (candidate.path().equals(existing.path())
+                            || candidate.path().startsWith(existing.path())
+                            || existing.path().startsWith(candidate.path())) {
+                        throw new IllegalArgumentException("storages.path roots of different archives must not be "
+                                + "equal or nested: " + existing + " and " + candidate);
+                    }
+                }
+                storageRoots.add(candidate);
+            }
         }
     }
 
@@ -120,10 +137,18 @@ public class ArchiveConfigValidator implements InitializingBean {
             throw new IllegalArgumentException("storages.path must not be blank");
         }
         try {
-            return Path.of(path).normalize();
+            Path normalized = Path.of(path).toAbsolutePath().normalize();
+            try {
+                return Files.exists(normalized) ? normalized.toRealPath() : normalized;
+            } catch (IOException ignored) {
+                return normalized;
+            }
         } catch (InvalidPathException exception) {
             throw new IllegalArgumentException("storages.path must be valid: " + path, exception);
         }
+    }
+
+    private record StorageRoot(UUID archiveId, String storageName, Path path) {
     }
 
     private void validateNonNegative(long value, String parameter) {

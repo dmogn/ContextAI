@@ -172,9 +172,29 @@ class ArchiveConfigTest {
     }
 
     @Test
-    void allowsSameStorageNameAndPathInDifferentArchives() {
+    void rejectsSameStorageRootInDifferentArchives() {
         ArchiveConfig config = validConfig();
         config.getArchives().add(archive(SECOND_ARCHIVE_ID, "second"));
+
+        assertInvalid(config, "different archives");
+    }
+
+    @Test
+    void rejectsNestedStorageRootInDifferentArchives() {
+        ArchiveConfig config = validConfig();
+        ConfigArchive second = archive(SECOND_ARCHIVE_ID, "second");
+        second.getStorages().get(0).setPath("/data/archive-1/nested");
+        config.getArchives().add(second);
+
+        assertInvalid(config, "different archives");
+    }
+
+    @Test
+    void allowsSameStorageNameWithDisjointRootsInDifferentArchives() {
+        ArchiveConfig config = validConfig();
+        ConfigArchive second = archive(SECOND_ARCHIVE_ID, "second");
+        second.getStorages().get(0).setPath("/data/archive-2");
+        config.getArchives().add(second);
 
         assertThatCode(() -> validator.validate(config)).doesNotThrowAnyException();
     }

@@ -104,16 +104,17 @@ public class ActiveBucketManager {
     }
 
     private void closeBucketInternal(UUID bucketId) {
-        ActiveBucket active = activeById.remove(bucketId);
+        ActiveBucket active = activeById.get(bucketId);
         if (active == null) {
             return;
         }
-        activeIdByArchive.remove(active.getBucket().getArchiveId(), bucketId);
         try {
             active.close();
         } finally {
             save(active);
         }
+        activeById.remove(bucketId, active);
+        activeIdByArchive.remove(active.getBucket().getArchiveId(), bucketId);
     }
 
     @Scheduled(fixedDelayString = "${context.archive.fs.bucket-close-check-interval:1s}")
@@ -200,7 +201,8 @@ public class ActiveBucketManager {
         bucket.setSize(0L);
         bucket.setCreatedAt(LocalDateTime.now(clock));
         bucket.setLastWriteAt(bucket.getCreatedAt());
-        List<StorageService> storages = storageRegistry.selectWriteStorages(archiveId, replicas, bytes);
+        List<StorageService> storages = storageRegistry.selectWriteStorages(archiveId, replicas,
+                ZipCapacity.admissionReservation(0, bytes));
         ActiveBucket active = new ActiveBucket(bucket, storages, archiveConfig.getPathDepth(), clock);
         activeById.put(bucket.getId(), active);
         activeIdByArchive.put(archiveId, bucket.getId());
