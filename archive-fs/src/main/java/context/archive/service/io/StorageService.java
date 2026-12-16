@@ -78,6 +78,18 @@ public class StorageService {
         return resolve(relativePath).toFile();
     }
 
+    public Path getRoot() {
+        return root;
+    }
+
+    public long usedBytes() {
+        try {
+            return managedBytes();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot calculate used bytes of storage " + storage.getName(), e);
+        }
+    }
+
     public synchronized OutputStream openArchiveOutputStream(UUID id) {
         Objects.requireNonNull(id, "id");
         String relativePath = FilePathStrategy.archiveFilePath(id, pathDepth);

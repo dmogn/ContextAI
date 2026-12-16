@@ -298,14 +298,15 @@ public class FSMediaServiceImpl implements MediaService {
             throw new IllegalArgumentException("Bucket and bucket id cannot be null");
         }
         BucketEntity entity = bucketEntity(bucket.getId());
-        return archiveLockManager.withArchiveLock(entity.getArchiveId(), () -> {
+        ArchiveLockManager.ArchiveLockHandle lock = archiveLockManager.lockArchive(entity.getArchiveId());
+        try {
             activeBucketManager.closeBucket(bucket.getId());
             List<IOException> failures = new ArrayList<>();
             for (BucketLocationEntity location : replicaManager.readBucketLocations(bucket.getId())) {
                 try {
                     InputNaturalOrderIterator input = new ArchiveFactory().initInputNaturalOrderIterator(
                             ArchiveFactory.ArchiveImplementation.ZIP, replicaManager.bucketFile(location));
-                    return new FSBucketNOIterator(bucket, mediaRepository, mediaMapper, input);
+                    return new FSBucketNOIterator(bucket, mediaRepository, mediaMapper, input, lock);
                 } catch (UncheckedIOException | IllegalArgumentException e) {
                     failures.add(e instanceof UncheckedIOException unchecked
                             ? unchecked.getCause() : new IOException(e));
@@ -318,7 +319,10 @@ public class FSMediaServiceImpl implements MediaService {
             UncheckedIOException failure = new UncheckedIOException("Cannot iterate bucket " + bucket.getId(), cause);
             failures.stream().skip(1).forEach(failure::addSuppressed);
             throw failure;
-        });
+        } catch (RuntimeException | Error e) {
+            lock.close();
+            throw e;
+        }
     }
 
     private BucketEntity bucketEntity(UUID bucketId) {

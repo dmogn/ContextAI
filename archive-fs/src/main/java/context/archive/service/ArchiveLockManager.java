@@ -6,6 +6,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 @Component
@@ -14,16 +15,17 @@ public class ArchiveLockManager {
     private final ConcurrentMap<UUID, ArchiveLock> locks = new ConcurrentHashMap<>();
 
     public <T> T withArchiveLock(UUID archiveId, Supplier<T> action) {
-        Objects.requireNonNull(archiveId, "archiveId");
         Objects.requireNonNull(action, "action");
-        ArchiveLock lock = acquire(archiveId);
-        try {
-            synchronized (lock.monitor) {
-                return action.get();
-            }
-        } finally {
-            release(archiveId, lock);
+        try (ArchiveLockHandle ignored = lockArchive(archiveId)) {
+            return action.get();
         }
+    }
+
+    public ArchiveLockHandle lockArchive(UUID archiveId) {
+        Objects.requireNonNull(archiveId, "archiveId");
+        ArchiveLock lock = acquire(archiveId);
+        lock.mutex.lock();
+        return new ArchiveLockHandle(archiveId, lock);
     }
 
     private ArchiveLock acquire(UUID archiveId) {
@@ -44,9 +46,30 @@ public class ArchiveLockManager {
         });
     }
 
+    public final class ArchiveLockHandle implements AutoCloseable {
+
+        private final UUID archiveId;
+        private final ArchiveLock lock;
+        private boolean closed;
+
+        private ArchiveLockHandle(UUID archiveId, ArchiveLock lock) {
+            this.archiveId = archiveId;
+            this.lock = lock;
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                lock.mutex.unlock();
+                release(archiveId, lock);
+            }
+        }
+    }
+
     private static final class ArchiveLock {
 
-        private final Object monitor = new Object();
+        private final ReentrantLock mutex = new ReentrantLock();
 
         private int users;
     }

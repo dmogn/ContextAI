@@ -26,13 +26,20 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
     private final InputNaturalOrderIterator input;
     private final Map<String, Media> mediaByEntry;
     private final UUID bucketId;
+    private final ArchiveLockManager.ArchiveLockHandle archiveLock;
     private Pair<Media, byte[]> next;
     private boolean closed;
 
     FSBucketNOIterator(Bucket bucket, MediaRepository mediaRepository, MediaMapper mediaMapper,
                        InputNaturalOrderIterator input) {
+        this(bucket, mediaRepository, mediaMapper, input, null);
+    }
+
+    FSBucketNOIterator(Bucket bucket, MediaRepository mediaRepository, MediaMapper mediaMapper,
+                       InputNaturalOrderIterator input, ArchiveLockManager.ArchiveLockHandle archiveLock) {
         this.input = input;
         this.bucketId = bucket.getId();
+        this.archiveLock = archiveLock;
         this.mediaByEntry = new HashMap<>();
         try {
             for (MediaEntity entity : mediaRepository.findByBucketIdOrderById(bucket.getId())) {
@@ -93,7 +100,13 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
         if (!closed) {
             closed = true;
             next = null;
-            input.close();
+            try {
+                input.close();
+            } finally {
+                if (archiveLock != null) {
+                    archiveLock.close();
+                }
+            }
         }
     }
 
