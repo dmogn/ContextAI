@@ -85,11 +85,12 @@ void saveContent(UUID archiveId, Media media, byte[] bytes);
 - `rewrite(archiveId)`;
 - `rebalance(archiveId)`.
 
-Операции возвращают отчёты со счётчиками проверенных, изменённых, пропущенных и ошибочных объектов и списком ошибок. Эти же сведения сохраняются в maintenance log.
+Операции возвращают `MaintenanceReport(scanned, updated, deleted, repaired, skipped, errors)`. Поле `errors` — неизменяемый список `MaintenanceError(objectId, storageName, message)`. Строковое представление того же отчёта сохраняется в maintenance log.
 
 ### 4.2 Внутренние компоненты
 
-- `ActiveBucketManager` — создание и закрытие bucket, открытые ZIP-потоки, лимиты, планирование таймаутов, graceful shutdown и recovery.
+- `ActiveBucketManager` — создание и закрытие bucket, открытые ZIP-потоки, лимиты, планирование таймаутов и graceful shutdown.
+- `ZipRecoveryService` — recovery оставшихся `ACTIVE` bucket при запуске приложения.
 - `StorageService` — операции над одним Storage: временные файлы, перемещение с `ATOMIC_MOVE` и обычным fallback, чтение, копирование, перезапись и удаление. Все пути нормализуются и ограничиваются корнем Storage.
 - `ReplicaManager` — выбор Storage, регистрация состояний реплик, round-robin чтение и восстановление копий.
 - `MediaMapper` — преобразование API `Media` в JPA-сущность и обратно без переноса служебных location в публичную модель.
@@ -197,7 +198,7 @@ Media больше `size-limit-for-separated-file` сохраняется как
 ## 7. Потокобезопасность
 
 - Добавление в активный bucket защищено блокировкой Archive; создание и выбор bucket происходят под этой же блокировкой.
-- Закрытие и чтение bucket защищены блокировкой bucket, общей с `ActiveBucketManager`.
+- Закрытие и чтение bucket защищены блокировкой Archive, общей с `ActiveBucketManager`, записью Media и maintenance.
 - Round-robin счётчики и реестр активных bucket потокобезопасны.
 - Maintenance на одном Archive выполняется эксклюзивно по отношению к записи, чтению содержимого и другому maintenance. Iterator удерживает archive lock до исчерпания, ошибки или `close`; maintenance из другого потока ждёт освобождения, а same-thread reentrant maintenance отклоняется с `IllegalStateException` до изменений файлов и БД. На разных Archive операции независимы.
 - Планировщик проверяет оба таймаута и закрывает bucket под теми же блокировками, что и обычная запись.
@@ -237,7 +238,7 @@ Media больше `size-limit-for-separated-file` сохраняется как
 
 ### 9.2 Rewrite
 
-Все активные bucket Archive закрываются. Каждый известный файл перезаписывается через временный файл в том же Storage с последующим `ATOMIC_MOVE` либо обычным fallback при его неподдержке. До замены проверяется размер и, если включено, checksum. Location и путь не меняются; результат попадает в log.
+Все активные bucket Archive закрываются. Каждый известный файл перезаписывается через временный файл в том же Storage с последующим `ATOMIC_MOVE` либо обычным fallback при его неподдержке. До и после замены содержимое читается повторно: для ZIP проверяется наличие всех ожидаемых entries, а при включённом `verify-checksum` дополнительно сверяется SHA-256. Location и путь не меняются; результат попадает в log.
 
 ### 9.3 Rebalance
 
@@ -261,6 +262,7 @@ context:
       path-depth: 2
       bucket-idle-timeout: 60s
       bucket-max-lifetime: 15m
+      bucket-close-check-interval: 1s
       rebalance-target-fill-ratio: 0.8
       archives:
         - id: 11111111-2222-3333-4444-555555555555
