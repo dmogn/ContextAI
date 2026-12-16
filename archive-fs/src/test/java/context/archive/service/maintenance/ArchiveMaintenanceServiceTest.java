@@ -473,7 +473,7 @@ class ArchiveMaintenanceServiceTest {
     }
 
     @Test
-    void inventoryAdoptsStandaloneActualPathAndDeletesOnlyDeterministicDuplicate() throws IOException {
+    void inventoryAdoptsStandaloneActualPathAndRetainsDeterministicDuplicate() throws IOException {
         UUID mediaId = UUID.randomUUID();
         saveFileMedia(mediaId, CONTENT, disk1);
         MediaLocationEntity location = mediaLocationRepository
@@ -498,8 +498,52 @@ class ArchiveMaintenanceServiceTest {
                 .replace('\\', '/'));
         assertThat(restored.getState()).isEqualTo(LocationState.AVAILABLE);
         assertThat(selected).exists();
-        assertThat(duplicate).doesNotExist();
-        assertThat(report.deleted()).isOne();
+        assertThat(duplicate).exists();
+        assertThat(Files.readAllBytes(duplicate)).isEqualTo(CONTENT);
+        assertThat(report.deleted()).isZero();
+        assertThat(report.skipped()).isOne();
+        assertThat(mediaService.getContent(mediaId)).isEqualTo(CONTENT);
+    }
+
+    @Test
+    void inventoryRetainsHealthyDuplicateWhenSelectedReplicaIsCorrupt() throws IOException {
+        UUID mediaId = UUID.randomUUID();
+        saveFileMedia(mediaId, CONTENT, disk1);
+        MediaLocationEntity location = mediaLocationRepository
+                .findById(new LocationId(mediaId, "disk1")).orElseThrow();
+        Path stale = disk1.file(location.getFilePath()).toPath();
+        String fileName = FilePathStrategy.entryName(mediaId) + ".bin";
+        Path selected = disk1.getRoot().resolve("restored/a").resolve(fileName);
+        Path duplicate = disk1.getRoot().resolve("restored/z").resolve(fileName);
+        Files.createDirectories(selected.getParent());
+        Files.createDirectories(duplicate.getParent());
+        Files.move(stale, duplicate);
+        Files.copy(duplicate, selected);
+        Files.write(selected, ORPHAN);
+
+        MaintenanceReport report = maintenance.inventory(ARCHIVE_ID,
+                new InventoryOptions(false, false, true, true, false));
+
+        MediaLocationEntity corrupt = mediaLocationRepository
+                .findById(new LocationId(mediaId, "disk1")).orElseThrow();
+        assertThat(corrupt.getState()).isEqualTo(LocationState.CORRUPT);
+        assertThat(corrupt.getFilePath()).isEqualTo(disk1.getRoot().relativize(selected).toString()
+                .replace('\\', '/'));
+        assertThat(duplicate).exists();
+        assertThat(Files.readAllBytes(duplicate)).isEqualTo(CONTENT);
+        assertThat(report.deleted()).isZero();
+        assertThat(report.skipped()).isOne();
+
+        Files.delete(selected);
+        MaintenanceReport adopted = maintenance.inventory(ARCHIVE_ID,
+                new InventoryOptions(false, false, true, true, false));
+
+        MediaLocationEntity restored = mediaLocationRepository
+                .findById(new LocationId(mediaId, "disk1")).orElseThrow();
+        assertThat(restored.getState()).isEqualTo(LocationState.AVAILABLE);
+        assertThat(restored.getFilePath()).isEqualTo(disk1.getRoot().relativize(duplicate).toString()
+                .replace('\\', '/'));
+        assertThat(adopted.deleted()).isZero();
         assertThat(mediaService.getContent(mediaId)).isEqualTo(CONTENT);
     }
 

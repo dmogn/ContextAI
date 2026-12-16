@@ -32,6 +32,7 @@ final class ActiveBucket {
     private final Map<String, StorageService> storages = new LinkedHashMap<>();
     private final Map<String, BucketLocationEntity> locations = new LinkedHashMap<>();
     private LocalDateTime lastWriteAt;
+    private boolean closeSucceeded;
 
     ActiveBucket(BucketEntity bucket, List<StorageService> selectedStorages, int pathDepth, Clock clock) {
         this.bucket = bucket;
@@ -69,7 +70,9 @@ final class ActiveBucket {
                 stream.closeArchiveEntry();
                 stream.flush();
                 StorageService storage = storages.get(storageName);
-                if (storage.remainingCapacity() < ZipCapacity.finalizationOverhead(bucket.getMediaCount() + 1)) {
+                long centralDirectoryOffset = storage.size(locations.get(storageName).getFilePath());
+                if (storage.remainingCapacity() < ZipCapacity.finalizationOverhead(
+                        bucket.getMediaCount() + 1, centralDirectoryOffset)) {
                     throw new IOException("ZIP finalization overhead exceeds remaining capacity on " + storageName);
                 }
                 appended++;
@@ -89,10 +92,13 @@ final class ActiveBucket {
     }
 
     synchronized boolean hasCapacity(long bytes) {
-        long reservation = ZipCapacity.admissionReservation(bucket.getMediaCount(), bytes);
         for (String storageName : new ArrayList<>(streams.keySet())) {
             try {
-                if (storages.get(storageName).remainingCapacity() < reservation) {
+                StorageService storage = storages.get(storageName);
+                long currentOffset = storage.size(locations.get(storageName).getFilePath());
+                long reservation = ZipCapacity.admissionReservation(
+                        bucket.getMediaCount(), currentOffset, bytes);
+                if (storage.remainingCapacity() < reservation) {
                     return false;
                 }
             } catch (RuntimeException e) {
@@ -110,24 +116,35 @@ final class ActiveBucket {
         if (bucket.getState() == BucketState.SEALED) {
             return;
         }
-        List<IOException> failures = new ArrayList<>();
-        for (String storageName : new ArrayList<>(streams.keySet())) {
-            try {
-                streams.get(storageName).close();
-                verifyActualCapacity(storages.get(storageName));
-            } catch (IOException | RuntimeException e) {
-                failures.add(asIOException(e));
-                locations.get(storageName).setState(LocationState.MISSING);
-                locations.get(storageName).setLastCheckedAt(LocalDateTime.now(clock));
+        if (!closeSucceeded) {
+            List<IOException> failures = new ArrayList<>();
+            int closed = 0;
+            for (String storageName : new ArrayList<>(streams.keySet())) {
+                try {
+                    streams.get(storageName).close();
+                    verifyActualCapacity(storages.get(storageName));
+                    streams.remove(storageName);
+                    storages.remove(storageName);
+                    locations.get(storageName).setState(LocationState.AVAILABLE);
+                    locations.get(storageName).setLastCheckedAt(LocalDateTime.now(clock));
+                    closed++;
+                } catch (IOException | RuntimeException e) {
+                    failures.add(asIOException(e));
+                    locations.get(storageName).setState(LocationState.MISSING);
+                    locations.get(storageName).setLastCheckedAt(LocalDateTime.now(clock));
+                }
             }
+            if (closed == 0) {
+                bucket.setState(BucketState.ACTIVE);
+                bucket.setSealedAt(null);
+                throw failure("Cannot close any ZIP replica for bucket " + bucket.getId(), failures);
+            }
+            streams.clear();
+            storages.clear();
+            closeSucceeded = true;
         }
-        streams.clear();
-        storages.clear();
         bucket.setState(BucketState.SEALED);
         bucket.setSealedAt(LocalDateTime.now(clock));
-        if (!failures.isEmpty() && locations.values().stream().noneMatch(this::isAvailable)) {
-            throw failure("Cannot close any ZIP replica for bucket " + bucket.getId(), failures);
-        }
     }
 
     synchronized void restore(long mediaCount, long size, LocalDateTime lastWriteAt,
@@ -169,10 +186,6 @@ final class ActiveBucket {
         BucketLocationEntity location = locations.get(storageName);
         location.setState(LocationState.MISSING);
         location.setLastCheckedAt(LocalDateTime.now(clock));
-    }
-
-    private boolean isAvailable(BucketLocationEntity location) {
-        return location.getState() == LocationState.AVAILABLE;
     }
 
     private void verifyActualCapacity(StorageService storage) throws IOException {

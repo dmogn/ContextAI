@@ -15,11 +15,13 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -38,6 +40,7 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
     private final boolean verifyChecksum;
     private final List<IOException> failures = new ArrayList<>();
     private final List<String> returnedEntries = new ArrayList<>();
+    private final Set<String> seenKnownEntries = new HashSet<>();
     private InputNaturalOrderIterator input;
     private BucketLocationEntity currentLocation;
     private Pair<Media, byte[]> next;
@@ -108,9 +111,13 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
                     close();
                     return false;
                 }
-                Media media = mediaByEntry.get(entry.get().getFirst());
+                String entryName = entry.get().getFirst();
+                Media media = mediaByEntry.get(entryName);
                 if (media == null) {
-                    throw new IOException("Unknown media ZIP entry " + entry.get().getFirst()
+                    continue;
+                }
+                if (!seenKnownEntries.add(entryName)) {
+                    throw new IOException("Duplicate media ZIP entry " + entryName
                             + " in bucket " + bucketId);
                 }
                 byte[] bytes = entry.get().getSecond();
@@ -189,12 +196,17 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
         currentLocation = pendingLocations.remove(0);
         input = inputFactory.apply(currentLocation);
         for (String expectedEntry : returnedEntries) {
-            Optional<Pair<String, byte[]>> entry = input.next();
+            Optional<Pair<String, byte[]>> entry;
+            do {
+                entry = input.next();
+            } while (entry.isPresent() && !mediaByEntry.containsKey(entry.get().getFirst()));
             if (entry.isEmpty() || !expectedEntry.equals(entry.get().getFirst())) {
                 throw new IOException("Physical ZIP order differs on replica "
                         + currentLocation.getId().getStorageName() + " for bucket " + bucketId);
             }
         }
+        seenKnownEntries.clear();
+        seenKnownEntries.addAll(returnedEntries);
         return true;
     }
 

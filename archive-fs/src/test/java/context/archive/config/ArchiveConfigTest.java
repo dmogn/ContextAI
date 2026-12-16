@@ -2,6 +2,7 @@ package context.archive.config;
 
 import context.archive.model.Storage;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.context.ConfigurationPropertiesAutoConfiguration;
 import org.springframework.boot.context.properties.bind.Bindable;
@@ -9,6 +10,9 @@ import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -18,6 +22,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 class ArchiveConfigTest {
 
@@ -176,7 +181,7 @@ class ArchiveConfigTest {
         ArchiveConfig config = validConfig();
         config.getArchives().add(archive(SECOND_ARCHIVE_ID, "second"));
 
-        assertInvalid(config, "different archives");
+        assertInvalid(config, "roots must not be equal or nested");
     }
 
     @Test
@@ -186,7 +191,33 @@ class ArchiveConfigTest {
         second.getStorages().get(0).setPath("/data/archive-1/nested");
         config.getArchives().add(second);
 
-        assertInvalid(config, "different archives");
+        assertInvalid(config, "roots must not be equal or nested");
+    }
+
+    @Test
+    void rejectsNestedStorageRootWithinSameArchive() {
+        ArchiveConfig config = validConfig();
+        config.getArchives().get(0).getStorages().add(storage("disk2", "/data/archive-1/nested"));
+
+        assertInvalid(config, "roots must not be equal or nested");
+    }
+
+    @Test
+    void rejectsExistingSymlinkAliasRoot(@TempDir Path root) throws IOException {
+        Path real = Files.createDirectories(root.resolve("real"));
+        Path alias = root.resolve("alias");
+        createSymbolicLinkOrAbort(alias, real);
+
+        assertInvalid(configWithRoots(real, alias), "roots must not be equal or nested");
+    }
+
+    @Test
+    void rejectsNonexistingChildBelowSymlinkAlias(@TempDir Path root) throws IOException {
+        Path real = Files.createDirectories(root.resolve("real"));
+        Path alias = root.resolve("alias");
+        createSymbolicLinkOrAbort(alias, real);
+
+        assertInvalid(configWithRoots(real, alias.resolve("child")), "roots must not be equal or nested");
     }
 
     @Test
@@ -284,6 +315,23 @@ class ArchiveConfigTest {
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> validator.validate(config))
                 .withMessageContaining(parameter);
+    }
+
+    private ArchiveConfig configWithRoots(Path first, Path second) {
+        ArchiveConfig config = validConfig();
+        config.getArchives().get(0).getStorages().get(0).setPath(first.toString());
+        ConfigArchive other = archive(SECOND_ARCHIVE_ID, "second");
+        other.getStorages().get(0).setPath(second.toString());
+        config.getArchives().add(other);
+        return config;
+    }
+
+    private void createSymbolicLinkOrAbort(Path link, Path target) {
+        try {
+            Files.createSymbolicLink(link, target);
+        } catch (UnsupportedOperationException | IOException | SecurityException e) {
+            abort("Symbolic links are unavailable: " + e.getMessage());
+        }
     }
 
     private ArchiveConfig validConfig() {

@@ -90,8 +90,8 @@ public class ArchiveConfigValidator implements InitializingBean {
                     if (candidate.path().equals(existing.path())
                             || candidate.path().startsWith(existing.path())
                             || existing.path().startsWith(candidate.path())) {
-                        throw new IllegalArgumentException("storages.path roots of different archives must not be "
-                                + "equal or nested: " + existing + " and " + candidate);
+                        throw new IllegalArgumentException("storages.path roots must not be equal or nested: "
+                                + existing + " and " + candidate);
                     }
                 }
                 storageRoots.add(candidate);
@@ -138,8 +138,21 @@ public class ArchiveConfigValidator implements InitializingBean {
         }
         try {
             Path normalized = Path.of(path).toAbsolutePath().normalize();
+            Path existingAncestor = normalized;
+            Path nonexistentSuffix = Path.of("");
+            while (existingAncestor != null && !Files.exists(existingAncestor)) {
+                Path name = existingAncestor.getFileName();
+                if (name == null) {
+                    break;
+                }
+                nonexistentSuffix = name.resolve(nonexistentSuffix);
+                existingAncestor = existingAncestor.getParent();
+            }
+            if (existingAncestor == null) {
+                return normalized;
+            }
             try {
-                return Files.exists(normalized) ? normalized.toRealPath() : normalized;
+                return existingAncestor.toRealPath().resolve(nonexistentSuffix).normalize();
             } catch (IOException ignored) {
                 return normalized;
             }

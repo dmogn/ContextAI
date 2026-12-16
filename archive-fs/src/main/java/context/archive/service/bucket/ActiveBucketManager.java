@@ -110,8 +110,21 @@ public class ActiveBucketManager {
         }
         try {
             active.close();
-        } finally {
+        } catch (RuntimeException closeFailure) {
+            try {
+                save(active);
+            } catch (RuntimeException saveFailure) {
+                closeFailure.addSuppressed(saveFailure);
+            }
+            throw closeFailure;
+        }
+        try {
             save(active);
+        } catch (RuntimeException saveFailure) {
+            BucketEntity bucket = active.getBucket();
+            active.restore(bucket.getMediaCount(), bucket.getSize(), active.getLastWriteAt(),
+                    BucketState.ACTIVE, null);
+            throw saveFailure;
         }
         activeById.remove(bucketId, active);
         activeIdByArchive.remove(active.getBucket().getArchiveId(), bucketId);

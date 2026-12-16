@@ -136,7 +136,8 @@ public class ArchiveMaintenanceService {
                 .sorted(Comparator.comparing(location -> location.getId().getObjectId()))
                 .toList());
 
-        actualizeInventoryPaths(archiveId, fileMedia, buckets, mediaLocations, bucketLocations, result);
+        Set<Path> retainedDuplicatePaths = actualizeInventoryPaths(
+                archiveId, fileMedia, buckets, mediaLocations, bucketLocations, result);
         for (MediaLocationEntity location : mediaLocations) {
             inspectMediaLocation(fileMedia.get(location.getId().getObjectId()), location, options, result);
         }
@@ -157,14 +158,16 @@ public class ArchiveMaintenanceService {
             expectedPaths.add(path(location.getArchiveId(), location.getId().getStorageName(), location.getFilePath()));
         }
         for (Storage storage : archive(archiveId).getStorages()) {
-            scanStorage(storageRegistry.storage(archiveId, storage.getName()), expectedPaths, options, result);
+            scanStorage(storageRegistry.storage(archiveId, storage.getName()), expectedPaths,
+                    retainedDuplicatePaths, options, result);
         }
     }
 
-    private void actualizeInventoryPaths(UUID archiveId, Map<UUID, MediaEntity> fileMedia,
-                                         Map<UUID, BucketEntity> buckets,
-                                         List<MediaLocationEntity> mediaLocations,
-                                         List<BucketLocationEntity> bucketLocations, ReportBuilder result) {
+    private Set<Path> actualizeInventoryPaths(UUID archiveId, Map<UUID, MediaEntity> fileMedia,
+                                              Map<UUID, BucketEntity> buckets,
+                                              List<MediaLocationEntity> mediaLocations,
+                                              List<BucketLocationEntity> bucketLocations, ReportBuilder result) {
+        Set<Path> retainedDuplicatePaths = new HashSet<>();
         Map<LocationId, MediaLocationEntity> mediaById = new HashMap<>();
         mediaLocations.forEach(location -> mediaById.put(location.getId(), location));
         Map<LocationId, BucketLocationEntity> bucketsById = new HashMap<>();
@@ -204,6 +207,10 @@ public class ArchiveMaintenanceService {
                     return created;
                 });
                 Path selected = selectActualPath(storage, entry.getValue(), location.getFilePath());
+                entry.getValue().stream()
+                        .filter(candidate -> !candidate.equals(selected))
+                        .map(candidate -> candidate.toAbsolutePath().normalize())
+                        .forEach(retainedDuplicatePaths::add);
                 String actualPath = relativePath(storage, selected);
                 if (!actualPath.equals(location.getFilePath())) {
                     location.setFilePath(actualPath);
@@ -225,6 +232,10 @@ public class ArchiveMaintenanceService {
                     return created;
                 });
                 Path selected = selectActualPath(storage, entry.getValue(), location.getFilePath());
+                entry.getValue().stream()
+                        .filter(candidate -> !candidate.equals(selected))
+                        .map(candidate -> candidate.toAbsolutePath().normalize())
+                        .forEach(retainedDuplicatePaths::add);
                 String actualPath = relativePath(storage, selected);
                 if (!actualPath.equals(location.getFilePath())) {
                     location.setFilePath(actualPath);
@@ -234,6 +245,7 @@ public class ArchiveMaintenanceService {
                 bucketLocationRepository.save(location);
             });
         }
+        return retainedDuplicatePaths;
     }
 
     private static Path selectActualPath(StorageService storage, List<Path> candidates, String storedPath) {
@@ -450,7 +462,7 @@ public class ArchiveMaintenanceService {
         copyChecked(sourcePath, targetPath, true, path -> readZip(path, expected, true, false, null));
     }
 
-    private void scanStorage(StorageService storage, Set<Path> expectedPaths,
+    private void scanStorage(StorageService storage, Set<Path> expectedPaths, Set<Path> retainedDuplicatePaths,
                              InventoryOptions options, ReportBuilder result) {
         try (Stream<Path> paths = Files.walk(storage.getRoot())) {
             for (Path path : paths.filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).toList()) {
@@ -458,6 +470,10 @@ public class ArchiveMaintenanceService {
                     continue;
                 }
                 result.scanned++;
+                if (retainedDuplicatePaths.contains(path.toAbsolutePath().normalize())) {
+                    result.skipped++;
+                    continue;
+                }
                 String storageName = storage.getStorage().getName();
                 ManagedName managed = managedName(path.getFileName().toString());
                 if (managed == null) {

@@ -476,6 +476,58 @@ class FSMediaServiceImplTest {
     }
 
     @Test
+    void iteratorSkipsOrphansOnIdenticalReplicasWithoutCorruptingLocations() throws IOException {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        activeBucketManager.closeBucket(bucketId);
+        List<BucketLocationEntity> locations = replicaManager.readBucketLocations(bucketId);
+        for (BucketLocationEntity location : locations) {
+            List<Map.Entry<String, byte[]>> entries = readZipEntries(location);
+            entries.add(1, Map.entry(FilePathStrategy.entryName(UUID.randomUUID()), CONTENT));
+            writeZipEntries(location, entries);
+        }
+        Bucket bucket = service.getBucketMetadata(bucketId).orElseThrow();
+
+        Iterator<org.springframework.data.util.Pair<Media, byte[]>> iterator =
+                service.mediaIteratorInNaturalOrder(bucket);
+        List<Media> iterated = new ArrayList<>();
+        iterator.forEachRemaining(pair -> iterated.add(pair.getFirst()));
+
+        assertThat(iterated).extracting(Media::getId).containsExactly(first.getId(), second.getId());
+        assertThat(bucketLocationRepository.findByIdObjectIdOrderByIdStorageNameAsc(bucketId))
+                .allSatisfy(location -> assertThat(location.getState()).isEqualTo(LocationState.AVAILABLE));
+    }
+
+    @Test
+    void iteratorDuplicateKnownEntryFailsOverWithoutReturningMediaTwice() throws IOException {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        activeBucketManager.closeBucket(bucketId);
+        BucketLocationEntity failing = replicaManager.readBucketLocations(bucketId).get(1);
+        List<Map.Entry<String, byte[]>> entries = readZipEntries(failing);
+        entries.add(1, Map.entry(FilePathStrategy.entryName(first.getId()), CONTENT));
+        writeZipEntries(failing, entries);
+        Bucket bucket = service.getBucketMetadata(bucketId).orElseThrow();
+
+        Iterator<org.springframework.data.util.Pair<Media, byte[]>> iterator =
+                service.mediaIteratorInNaturalOrder(bucket);
+        List<Media> iterated = new ArrayList<>();
+        iterator.forEachRemaining(pair -> iterated.add(pair.getFirst()));
+
+        assertThat(iterated).extracting(Media::getId).containsExactly(first.getId(), second.getId());
+        assertThat(bucketLocationRepository.findById(failing.getId())).get()
+                .extracting(BucketLocationEntity::getState).isEqualTo(LocationState.CORRUPT);
+    }
+
+    @Test
     void iteratorMidStreamIoFailureResumesAtNextPhysicalEntryOnHealthyReplica() throws IOException {
         archiveConfig.getArchives().set(0, archive(true));
         Media first = Media.builder().type(MediaType.COMPLEX).build();
@@ -486,6 +538,11 @@ class FSMediaServiceImplTest {
         service.saveContent(ARCHIVE_ID, third, CONTENT);
         UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
         activeBucketManager.closeBucket(bucketId);
+        for (BucketLocationEntity location : replicaManager.readBucketLocations(bucketId)) {
+            List<Map.Entry<String, byte[]>> entries = readZipEntries(location);
+            entries.add(1, Map.entry(FilePathStrategy.entryName(UUID.randomUUID()), CONTENT));
+            writeZipEntries(location, entries);
+        }
         BucketLocationEntity failing = replicaManager.readBucketLocations(bucketId).get(1);
         Path failingPath = storageRegistry.storage(ARCHIVE_ID, failing.getId().getStorageName())
                 .file(failing.getFilePath()).toPath();
@@ -843,6 +900,39 @@ class FSMediaServiceImplTest {
                 .hasCauseInstanceOf(IOException.class);
         assertThat(closes).hasValue(1);
         assertThatCode(() -> locks.rejectIfIteratorOwnedByCurrentThread(ARCHIVE_ID)).doesNotThrowAnyException();
+    }
+
+    private List<Map.Entry<String, byte[]>> readZipEntries(BucketLocationEntity location) throws IOException {
+        Path path = storageRegistry.storage(ARCHIVE_ID, location.getId().getStorageName())
+                .file(location.getFilePath()).toPath();
+        List<Map.Entry<String, byte[]>> entries = new ArrayList<>();
+        try (ZipFile zip = new ZipFile(path.toFile())) {
+            var enumeration = zip.entries();
+            while (enumeration.hasMoreElements()) {
+                ZipEntry entry = enumeration.nextElement();
+                try (var input = zip.getInputStream(entry)) {
+                    entries.add(Map.entry(entry.getName(), input.readAllBytes()));
+                }
+            }
+        }
+        return entries;
+    }
+
+    private void writeZipEntries(BucketLocationEntity location,
+                                 List<Map.Entry<String, byte[]>> entries) throws IOException {
+        Path path = storageRegistry.storage(ARCHIVE_ID, location.getId().getStorageName())
+                .file(location.getFilePath()).toPath();
+        Path temporary = Files.createTempFile(path.getParent(), "iterator-", ".zip");
+        try (OutputStream file = Files.newOutputStream(temporary);
+             org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream zip =
+                     new org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream(file)) {
+            for (Map.Entry<String, byte[]> entry : entries) {
+                zip.putArchiveEntry(new org.apache.commons.compress.archivers.zip.ZipArchiveEntry(entry.getKey()));
+                zip.write(entry.getValue());
+                zip.closeArchiveEntry();
+            }
+        }
+        Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
     }
 
     private void corruptZipEntry(BucketLocationEntity location, UUID mediaId) throws IOException {
