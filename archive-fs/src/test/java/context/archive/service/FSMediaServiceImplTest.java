@@ -738,6 +738,10 @@ class FSMediaServiceImplTest {
                 .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
         assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk2")))
                 .get().extracting(BucketLocationEntity::getState).isEqualTo(LocationState.MISSING);
+
+        disk2.archiveFailure = null;
+        activeBucketManager.closeBucket(bucketId);
+        assertThat(activeBucketManager.hasOpenStreams(bucketId)).isFalse();
     }
 
     @Test
@@ -823,6 +827,39 @@ class FSMediaServiceImplTest {
         assertThat(bucket.getSize()).isEqualTo(CONTENT.length + OTHER_CONTENT.length);
         assertThat(service.getContent(first.getId())).isEqualTo(CONTENT);
         assertThat(service.getContent(second.getId())).isEqualTo(OTHER_CONTENT);
+    }
+
+    @Test
+    void repeatedRollbacksReservePhysicalEntriesAgainstMaxSize() {
+        long maxSize = 1500L;
+        Storage boundedStorage = new Storage("disk1", root.resolve("disk1").toString(), maxSize);
+        disk1 = new RecordingStorageService(boundedStorage);
+        archiveConfig.getArchives().get(0).getStorages().clear();
+        archiveConfig.getArchives().get(0).getStorages().add(boundedStorage);
+        StorageRegistry realRegistry = new StorageRegistry(archiveConfig);
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
+                .thenAnswer(invocation -> realRegistry.selectWriteStorages(
+                        invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2)));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+
+        for (int i = 0; i < 12; i++) {
+            Media invalid = Media.builder()
+                    .type(MediaType.COMPLEX)
+                    .originalSourceType("x".repeat(300))
+                    .build();
+            assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, invalid, OTHER_CONTENT))
+                    .isInstanceOf(RuntimeException.class);
+            assertThat(disk1.usedBytes()).isLessThanOrEqualTo(maxSize);
+        }
+
+        assertThat(bucketRepository.findById(bucketId)).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+        assertThat(bucketLocationRepository.findById(new LocationId(bucketId, "disk1"))).get()
+                .extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+        assertThat(disk1.usedBytes()).isLessThanOrEqualTo(maxSize);
+        assertThat(service.getContent(first.getId())).isEqualTo(CONTENT);
     }
 
     @Test

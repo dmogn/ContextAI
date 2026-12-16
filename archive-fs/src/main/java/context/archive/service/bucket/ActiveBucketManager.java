@@ -38,6 +38,7 @@ public class ActiveBucketManager {
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
     private final ConcurrentMap<UUID, ActiveBucket> activeById = new ConcurrentHashMap<>();
+    private final ConcurrentMap<UUID, ActiveBucket> pendingCloseById = new ConcurrentHashMap<>();
     private final ConcurrentMap<UUID, UUID> activeIdByArchive = new ConcurrentHashMap<>();
     private final ThreadLocal<IllegalStateException> completionFailure = new ThreadLocal<>();
 
@@ -98,8 +99,11 @@ public class ActiveBucketManager {
             return;
         }
         ActiveBucket active = activeById.get(bucketId);
+        ActiveBucket pending = pendingCloseById.get(bucketId);
         if (active != null) {
             closeWithConsistency(active.getBucket().getArchiveId(), () -> closeBucketInternal(bucketId));
+        } else if (pending != null) {
+            closeWithConsistency(pending.getBucket().getArchiveId(), () -> closePendingInternal(bucketId));
         }
     }
 
@@ -128,6 +132,40 @@ public class ActiveBucketManager {
         }
         activeById.remove(bucketId, active);
         activeIdByArchive.remove(active.getBucket().getArchiveId(), bucketId);
+        retainForCleanup(active);
+    }
+
+    private void closePendingInternal(UUID bucketId) {
+        ActiveBucket pending = pendingCloseById.get(bucketId);
+        if (pending == null) {
+            return;
+        }
+        try {
+            pending.closeRemaining();
+        } catch (RuntimeException closeFailure) {
+            try {
+                saveCleanup(pending);
+            } catch (RuntimeException saveFailure) {
+                closeFailure.addSuppressed(saveFailure);
+            }
+            throw closeFailure;
+        }
+        saveCleanup(pending);
+        pendingCloseById.remove(bucketId, pending);
+    }
+
+    private void saveCleanup(ActiveBucket pending) {
+        if (bucketRepository.existsById(pending.getBucket().getId())) {
+            bucketLocationRepository.saveAll(pending.getLocations());
+        }
+    }
+
+    private void retainForCleanup(ActiveBucket active) {
+        if (active.hasOpenStreams()) {
+            pendingCloseById.put(active.getBucket().getId(), active);
+        } else {
+            pendingCloseById.remove(active.getBucket().getId(), active);
+        }
     }
 
     @Scheduled(fixedDelayString = "${context.archive.fs.bucket-close-check-interval:1s}")
@@ -142,6 +180,18 @@ public class ActiveBucketManager {
                         closeBucketInternal(bucketId);
                     }
                 });
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        for (ActiveBucket pending : new ArrayList<>(pendingCloseById.values())) {
+            UUID bucketId = pending.getBucket().getId();
+            try {
+                closeWithConsistency(pending.getBucket().getArchiveId(), () -> closePendingInternal(bucketId));
             } catch (RuntimeException e) {
                 if (failure == null) {
                     failure = e;
@@ -169,20 +219,36 @@ public class ActiveBucketManager {
     }
 
     public boolean hasOpenStreams(UUID bucketId) {
-        return activeById.containsKey(bucketId);
+        return activeById.containsKey(bucketId) || pendingCloseById.containsKey(bucketId);
     }
 
     public void closeForArchive(UUID archiveId) {
         UUID bucketId = activeIdByArchive.get(archiveId);
         if (bucketId != null) {
             closeBucket(bucketId);
+            return;
         }
+        pendingCloseById.values().stream()
+                .filter(pending -> pending.getBucket().getArchiveId().equals(archiveId))
+                .map(pending -> pending.getBucket().getId())
+                .forEach(this::closeBucket);
     }
 
     @PreDestroy
     public void closeAll() {
         RuntimeException failure = null;
         for (UUID bucketId : new ArrayList<>(activeById.keySet())) {
+            try {
+                closeBucket(bucketId);
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        for (UUID bucketId : new ArrayList<>(pendingCloseById.keySet())) {
             try {
                 closeBucket(bucketId);
             } catch (RuntimeException e) {
@@ -241,6 +307,7 @@ public class ActiveBucketManager {
         } catch (RuntimeException closeFailure) {
             failure.addSuppressed(closeFailure);
         }
+        retainForCleanup(active);
     }
 
     private boolean exceedsLimits(BucketEntity bucket, byte[] bytes) {
@@ -280,6 +347,8 @@ public class ActiveBucketManager {
                         } catch (RuntimeException e) {
                             throw new IllegalStateException("Cannot close rolled-back bucket " + bucket.getId()
                                     + "; its orphan ZIP requires recovery", e);
+                        } finally {
+                            retainForCleanup(active);
                         }
                     } else {
                         if (!activeById.containsKey(bucket.getId())) {

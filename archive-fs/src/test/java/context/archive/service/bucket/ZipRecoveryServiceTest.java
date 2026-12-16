@@ -158,6 +158,8 @@ class ZipRecoveryServiceTest {
         assertThat(bucketRepository.findById(bucket.getId())).get()
                 .extracting(BucketEntity::getSealedAt).isNotNull();
         assertThat(locationState(location)).isEqualTo(LocationState.AVAILABLE);
+        BucketLocationEntity recoveredLocation = bucketLocationRepository.findById(location.getId()).orElseThrow();
+        assertThat(recoveredLocation.getPhysicalEntryCount()).isEqualTo(1L);
         assertThat(zipEntries(path(location))).containsOnlyKeys(unknown);
     }
 

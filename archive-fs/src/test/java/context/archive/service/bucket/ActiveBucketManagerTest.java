@@ -382,6 +382,58 @@ class ActiveBucketManagerTest {
     }
 
     @Test
+    void partialCloseRetainsFailedStreamForRetryWithoutChangingSealedMetadata() throws IOException {
+        archiveConfig.getArchives().get(0).setMirroringEnabled(true);
+        CloseFailingStorage first = new CloseFailingStorage("partial-close-disk1");
+        CloseFailingStorage second = new CloseFailingStorage("partial-close-disk2");
+        second.failClose = false;
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(2), anyLong()))
+                .thenReturn(List.of(first, second));
+        byte[] content = "partial-close-retry".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        MediaEntity media = media(content);
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media, content);
+
+        manager.closeBucket(bucket.getId());
+
+        assertThat(bucket.getState()).isEqualTo(BucketState.SEALED);
+        assertThat(manager.hasOpenStreams(bucket.getId())).isTrue();
+        assertThat(first.openHandleCount()).isOne();
+        assertThat(second.openHandleCount()).isZero();
+        java.time.LocalDateTime sealedAt = bucket.getSealedAt();
+        assertThat(bucketLocationRepository.findById(new LocationId(bucket.getId(),
+                first.getStorage().getName()))).get().extracting(BucketLocationEntity::getState)
+                .isEqualTo(LocationState.MISSING);
+
+        assertThatThrownBy(() -> manager.closeBucket(bucket.getId()))
+                .isInstanceOf(java.io.UncheckedIOException.class);
+        assertThat(first.openHandleCount()).isOne();
+        assertThat(manager.hasOpenStreams(bucket.getId())).isTrue();
+        assertThat(bucket.getSealedAt()).isEqualTo(sealedAt);
+
+        first.failClose = false;
+        manager.closeBucket(bucket.getId());
+
+        assertThat(first.openHandleCount()).isZero();
+        assertThat(manager.hasOpenStreams(bucket.getId())).isFalse();
+        assertThat(bucket.getState()).isEqualTo(BucketState.SEALED);
+        assertThat(bucket.getSealedAt()).isEqualTo(sealedAt);
+        List<BucketLocationEntity> locations = bucketLocationRepository
+                .findByIdObjectIdOrderByIdStorageNameAsc(bucket.getId());
+        assertThat(locations).hasSize(2)
+                .allSatisfy(location -> assertThat(location.getState()).isEqualTo(LocationState.AVAILABLE));
+        for (BucketLocationEntity location : locations) {
+            StorageService storage = location.getId().getStorageName().equals(first.getStorage().getName())
+                    ? first : second;
+            try (var archive = new ArchiveFactory().initFSFileArchive(ArchiveFactory.ArchiveImplementation.ZIP,
+                    storage.file(location.getFilePath()))) {
+                String entryName = context.archive.service.io.FilePathStrategy.entryName(media.getId());
+                assertThat(archive.getEntries()).containsExactly(entryName);
+                assertThat(archive.get(entryName)).isEqualTo(content);
+            }
+        }
+    }
+
+    @Test
     void closeSaveFailureRestoresActiveStateAndAllowsSealingRetry() {
         when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
                 .thenReturn(List.of(disk2));
@@ -420,6 +472,8 @@ class ActiveBucketManagerTest {
     private final class CloseFailingStorage extends StorageService {
 
         private volatile boolean failClose = true;
+        private int opened;
+        private int closed;
 
         private CloseFailingStorage(String name) {
             super(new Storage(name, root.resolve(name).toString(), 10_000L), 2);
@@ -428,6 +482,7 @@ class ActiveBucketManagerTest {
         @Override
         public OutputStream openArchiveOutputStream(UUID id) {
             OutputStream output = super.openArchiveOutputStream(id);
+            opened++;
             return new FilterOutputStream(output) {
                 @Override
                 public void close() throws IOException {
@@ -435,8 +490,13 @@ class ActiveBucketManagerTest {
                         throw new IOException("Injected close failure");
                     }
                     super.close();
+                    closed++;
                 }
             };
+        }
+
+        private int openHandleCount() {
+            return opened - closed;
         }
     }
 

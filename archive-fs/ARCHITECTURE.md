@@ -142,7 +142,7 @@ void saveContent(UUID archiveId, Media media, byte[] bytes);
 - состояние `AVAILABLE`, `MISSING` или `CORRUPT`;
 - время последней проверки.
 
-`media_location` используется для отдельных файлов, `bucket_location` — для ZIP. Inline Media не имеют location. Пути в БД относительные, поэтому корень Storage можно переконфигурировать без изменения объектов.
+`media_location` используется для отдельных файлов, `bucket_location` — для ZIP. Дополнительно `bucket_location.physical_entry_count` хранит физическое число local entries реплики, включая записи незавершённых и откаченных сохранений; recovery восстанавливает значение сканированием фактического ZIP. Inline Media не имеют location. Пути в БД относительные, поэтому корень Storage можно переконфигурировать без изменения объектов.
 
 ### 5.4 `maintenance_log`
 
@@ -181,9 +181,11 @@ Media больше `size-limit-for-separated-file` сохраняется как
 
 После `writeNext` выполняется flush. Bucket закрывается, если после добавления достигнут `size-limit-for-archive` или `count-limit-for-archive`. Перед добавлением также проверяется оставшаяся ёмкость выбранных Storage: если новая запись не помещается, bucket закрывается до записи, а следующий bucket создаётся на других подходящих Storage. Следующее сохранение после закрытия создаёт новый bucket.
 
-Reservation рассчитывается отдельно для каждой реплики по фактическому текущему ZIP offset и консервативной deflate-границе содержимого. Он включает local/central headers, 32-byte имя, classic descriptor 16 bytes либо ZIP64 descriptor 24 bytes, local ZIP64 extra 20 bytes, центральный ZIP64 extra 28 bytes на каждую запись и EOCD 22 bytes. Central extra резервируется всегда; local extra и ZIP64 descriptor — при размере содержимого или его compression bound `>= 0xFFFFFFFF`. При `entries >= 0xFFFF` или central directory offset `>= 0xFFFFFFFF` дополнительно резервируются ZIP64 EOCD 56 bytes и locator 20 bytes. После flush проверка finalization повторяется по фактическому central directory offset.
+Reservation рассчитывается отдельно для каждой реплики по фактическому текущему ZIP offset, физическому числу attempted entries и консервативной deflate-границе содержимого. Счётчик увеличивается до `putArchiveEntry` и не уменьшается после ошибки записи или rollback БД, поэтому частичные и невидимые в метаданных Media entries также резервируют место. Он включает local/central headers, 32-byte имя, classic descriptor 16 bytes либо ZIP64 descriptor 24 bytes, local ZIP64 extra 20 bytes, центральный ZIP64 extra 28 bytes на каждую запись и EOCD 22 bytes. Central extra резервируется всегда; local extra и ZIP64 descriptor — при размере содержимого или его compression bound `>= 0xFFFFFFFF`. При `entries >= 0xFFFF` или central directory offset `>= 0xFFFFFFFF` дополнительно резервируются ZIP64 EOCD 56 bytes и locator 20 bytes. После flush проверка finalization повторяется по фактическому central directory offset.
 
 Bucket получает `SEALED` только после успешного закрытия хотя бы одной реплики и сохранения состояния в БД. Если закрытие всех реплик завершилось ошибкой, их streams сохраняются для retry, а bucket остаётся `ACTIVE` с пустым `sealedAt`. Ошибка persistence возвращает in-memory bucket в `ACTIVE`; retry использует признак уже успешного физического закрытия и не переоткрывает освобождённые streams.
+
+После частичного sealing failed streams остаются во владении менеджера в отдельном pending-реестре. Повторное закрытие, scheduler, shutdown и закрытие перед чтением/maintenance продолжают disposal через исходный output stream, поскольку повторный `ZipArchiveOutputStream.close()` может быть no-op. Успешный retry проверяет существующий ZIP, сохраняет `MISSING` для удалённого файла, освобождает ресурсы и изменяет только location cleanup metadata: состояние `SEALED` и исходный `sealedAt` bucket не перезаписываются. Пока close продолжает падать, ошибка возвращается вызывающему, а ресурсы остаются доступными для следующего retry.
 
 Перед чтением bucket и перед maintenance, требующим закрытый ZIP, bucket закрывается на всех доступных репликах. После этого он остаётся `SEALED`; чтение не переоткрывает его для записи.
 
@@ -206,7 +208,7 @@ Bucket получает `SEALED` только после успешного за
 - Round-robin счётчики и реестр активных bucket потокобезопасны.
 - Maintenance на одном Archive выполняется эксклюзивно по отношению к записи, чтению содержимого и другому maintenance. Iterator удерживает archive lock до исчерпания, ошибки или `close`; maintenance из другого потока ждёт освобождения, а same-thread reentrant maintenance отклоняется с `IllegalStateException` до изменений файлов и БД. На разных Archive операции независимы.
 - Планировщик проверяет оба таймаута и закрывает bucket под теми же блокировками, что и обычная запись.
-- При graceful shutdown выполняется попытка закрыть все output streams и перевести bucket в `SEALED`; при полном сбое закрытия ресурсы и `ACTIVE` сохраняются для последующего retry.
+- При graceful shutdown выполняется попытка закрыть все output streams и перевести активные bucket в `SEALED`; при полном сбое закрытия ресурсы и `ACTIVE` сохраняются для последующего retry. Для уже sealed bucket с failed replicas shutdown повторяет pending cleanup без изменения sealing metadata.
 
 Блокировки процессные; одна файловая директория не должна совместно изменяться несколькими экземплярами приложения без внешней координации.
 
@@ -216,7 +218,7 @@ Bucket получает `SEALED` только после успешного за
 
 1. Каждая доступная ZIP-реплика сканируется последовательно по local ZIP headers.
 2. Полностью прочитанные записи переносятся во временный валидный ZIP; неполный хвост отбрасывается.
-3. Временный ZIP заменяет повреждённый через `ATOMIC_MOVE` либо обычный fallback при его неподдержке, bucket переводится в `SEALED`.
+3. Временный ZIP заменяет повреждённый через `ATOMIC_MOVE` либо обычный fallback при его неподдержке, bucket переводится в `SEALED`; фактическое число recovered local entries сохраняется в `physical_entry_count` каждой восстановленной или пересобранной реплики.
 4. Записи сверяются с БД и checksum при настройке `verify-checksum=true`.
 5. Исправная реплика может служить источником для repair другой реплики. Неизвестные записи не удаляются recovery; этим управляет inventory с соответствующими опциями.
 

@@ -138,6 +138,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                 replica.path = storage.file(location.getFilePath()).toPath();
                 recover(replica.path);
                 replica.recovered = true;
+                location.setPhysicalEntryCount(countEntries(replica.path));
                 validate(replica.path, expectedMedia);
                 replica.valid = true;
                 if (source == null) {
@@ -182,8 +183,9 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                 } else {
                     rewriteValidArchives(target, List.of(source.path));
                 }
+                location.setPhysicalEntryCount(countEntries(target));
                 location.setState(LocationState.AVAILABLE);
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | IOException e) {
                 location.setState(LocationState.CORRUPT);
                 log.warn("Cannot repair bucket {} replica on storage {}", bucketId, storageName(location), e);
             }
@@ -193,6 +195,18 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         bucket.setState(BucketState.SEALED);
         bucket.setSealedAt(checkedAt);
         bucketRepository.save(bucket);
+    }
+
+    private long countEntries(Path archive) throws IOException {
+        long count = 0;
+        try (InputStream file = Files.newInputStream(archive);
+             ZipArchiveInputStream input = new ZipArchiveInputStream(file)) {
+            while (input.getNextEntry() != null) {
+                count = Math.incrementExact(count);
+                input.transferTo(OutputStream.nullOutputStream());
+            }
+        }
+        return count;
     }
 
     private void validate(Path archive, Map<String, MediaEntity> expectedMedia) throws IOException {

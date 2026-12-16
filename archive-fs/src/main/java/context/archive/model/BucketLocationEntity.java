@@ -38,4 +38,7 @@ public class BucketLocationEntity implements Serializable {
 
     @Column(name = "last_checked_at", nullable = false)
     private LocalDateTime lastCheckedAt;
+
+    @Column(name = "physical_entry_count", nullable = false)
+    private long physicalEntryCount;
 }
