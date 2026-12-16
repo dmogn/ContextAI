@@ -32,6 +32,8 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,11 +44,15 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
 
 @DataJpaTest
@@ -70,7 +76,7 @@ class ActiveBucketManagerTest {
     @Autowired
     private ArchiveConfig archiveConfig;
 
-    @Autowired
+    @MockitoSpyBean
     private BucketRepository bucketRepository;
 
     @Autowired
@@ -218,10 +224,50 @@ class ActiveBucketManagerTest {
         assertThat(bucket.getLastWriteAt()).isBefore(bucket.getSealedAt());
     }
 
+    @Test
+    void closeExpiredAttemptsLaterBucketsAndAggregatesFailures() {
+        List<UUID> archiveIds = List.of(ARCHIVE_ID, UUID.randomUUID(), UUID.randomUUID());
+        for (int i = 1; i < archiveIds.size(); i++) {
+            ConfigArchive archive = new ConfigArchive();
+            archive.setId(archiveIds.get(i));
+            archive.setName("archive-" + i);
+            archiveConfig.getArchives().add(archive);
+        }
+        byte[] content = "scheduled-close".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        for (UUID archiveId : archiveIds) {
+            when(storageRegistry.selectWriteStorages(eq(archiveId), eq(1), anyLong()))
+                    .thenReturn(List.of(disk2));
+            manager.append(archiveId, media(archiveId, content), content);
+        }
+        clock.advanceBy(archiveConfig.getBucketIdleTimeout().plusSeconds(1));
+        Map<?, ?> activeById = (Map<?, ?>) ReflectionTestUtils.getField(manager, "activeById");
+        List<UUID> candidateOrder = activeById.keySet().stream().map(UUID.class::cast).toList();
+        IllegalStateException firstFailure = new IllegalStateException("first close failure");
+        IllegalStateException secondFailure = new IllegalStateException("second close failure");
+        doThrow(firstFailure).when(bucketRepository).save(argThat(
+                bucket -> bucket.getId().equals(candidateOrder.get(0))));
+        doThrow(secondFailure).when(bucketRepository).save(argThat(
+                bucket -> bucket.getId().equals(candidateOrder.get(1))));
+
+        assertThatThrownBy(manager::closeExpired).isSameAs(firstFailure);
+
+        assertThat(firstFailure.getSuppressed()).containsExactly(secondFailure);
+        assertThat(bucketRepository.findById(candidateOrder.get(0))).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.ACTIVE);
+        assertThat(bucketRepository.findById(candidateOrder.get(1))).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.ACTIVE);
+        assertThat(bucketRepository.findById(candidateOrder.get(2))).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+    }
+
     private static MediaEntity media(byte[] bytes) {
+        return media(ARCHIVE_ID, bytes);
+    }
+
+    private static MediaEntity media(UUID archiveId, byte[] bytes) {
         MediaEntity media = new MediaEntity();
         media.setId(UUID.randomUUID());
-        media.setArchiveId(ARCHIVE_ID);
+        media.setArchiveId(archiveId);
         media.setLength((long) bytes.length);
         return media;
     }

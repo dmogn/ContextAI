@@ -118,14 +118,26 @@ public class ActiveBucketManager {
 
     @Scheduled(fixedDelayString = "${context.archive.fs.bucket-close-check-interval:1s}")
     public void closeExpired() {
+        RuntimeException failure = null;
         for (ActiveBucket candidate : new ArrayList<>(activeById.values())) {
             UUID bucketId = candidate.getBucket().getId();
-            closeWithConsistency(candidate.getBucket().getArchiveId(), () -> {
-                ActiveBucket active = activeById.get(bucketId);
-                if (active != null && expired(active, LocalDateTime.now(clock))) {
-                    closeBucketInternal(bucketId);
+            try {
+                closeWithConsistency(candidate.getBucket().getArchiveId(), () -> {
+                    ActiveBucket active = activeById.get(bucketId);
+                    if (active != null && expired(active, LocalDateTime.now(clock))) {
+                        closeBucketInternal(bucketId);
+                    }
+                });
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
                 }
-            });
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 
