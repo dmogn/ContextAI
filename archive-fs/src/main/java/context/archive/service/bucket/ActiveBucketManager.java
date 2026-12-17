@@ -223,15 +223,32 @@ public class ActiveBucketManager {
     }
 
     public void closeForArchive(UUID archiveId) {
+        RuntimeException failure = null;
         UUID bucketId = activeIdByArchive.get(archiveId);
         if (bucketId != null) {
-            closeBucket(bucketId);
-            return;
+            try {
+                closeBucket(bucketId);
+            } catch (RuntimeException e) {
+                failure = e;
+            }
         }
-        pendingCloseById.values().stream()
+        for (UUID pendingId : pendingCloseById.values().stream()
                 .filter(pending -> pending.getBucket().getArchiveId().equals(archiveId))
                 .map(pending -> pending.getBucket().getId())
-                .forEach(this::closeBucket);
+                .toList()) {
+            try {
+                closeBucket(pendingId);
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     @PreDestroy
@@ -352,8 +369,14 @@ public class ActiveBucketManager {
                         }
                     } else {
                         if (!activeById.containsKey(bucket.getId())) {
-                            bucket.setState(BucketState.SEALED);
-                            bucket.setSealedAt(LocalDateTime.now(clock));
+                            if (active.hasSealedReplica()) {
+                                bucket.setState(BucketState.SEALED);
+                                bucket.setSealedAt(LocalDateTime.now(clock));
+                            } else {
+                                bucket.setState(BucketState.ACTIVE);
+                                bucket.setSealedAt(null);
+                            }
+                            retainForCleanup(active);
                         }
                         reconcileAfterRollback(active);
                     }

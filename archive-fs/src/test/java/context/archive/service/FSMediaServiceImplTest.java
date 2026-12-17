@@ -21,6 +21,7 @@ import context.archive.repository.BucketRepository;
 import context.archive.repository.MediaLocationRepository;
 import context.archive.repository.MediaRepository;
 import context.archive.service.bucket.ActiveBucketManager;
+import context.archive.service.bucket.ZipRecoveryService;
 import context.archive.service.io.Checksums;
 import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageRegistry;
@@ -96,7 +97,7 @@ import static org.mockito.Mockito.when;
 })
 @ContextConfiguration(classes = FSMediaServiceImplTest.JpaTestConfiguration.class)
 @Import({ArchiveConfig.class, ArchiveFsLifecycleConfiguration.class, MediaMapper.class, ArchiveLockManager.class,
-        ReplicaManager.class, ActiveBucketManager.class, FSMediaServiceImpl.class})
+        ReplicaManager.class, ActiveBucketManager.class, FSMediaServiceImpl.class, ZipRecoveryService.class})
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 class FSMediaServiceImplTest {
 
@@ -120,6 +121,8 @@ class FSMediaServiceImplTest {
     private BucketLocationRepository bucketLocationRepository;
     @Autowired
     private ActiveBucketManager activeBucketManager;
+    @Autowired
+    private ZipRecoveryService zipRecoveryService;
     @Autowired
     private FSMediaServiceImpl service;
     @Autowired
@@ -528,6 +531,35 @@ class FSMediaServiceImplTest {
     }
 
     @Test
+    void iteratorCleanEofMissingFinalEntryFailsOverWithoutDuplicates() throws IOException {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        Media third = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+        service.saveContent(ARCHIVE_ID, third, CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        activeBucketManager.closeBucket(bucketId);
+        BucketLocationEntity failing = replicaManager.readBucketLocations(bucketId).get(1);
+        List<Map.Entry<String, byte[]>> entries = readZipEntries(failing);
+        entries.removeIf(entry -> entry.getKey().equals(FilePathStrategy.entryName(third.getId())));
+        writeZipEntries(failing, entries);
+        Bucket bucket = service.getBucketMetadata(bucketId).orElseThrow();
+
+        Iterator<org.springframework.data.util.Pair<Media, byte[]>> iterator =
+                service.mediaIteratorInNaturalOrder(bucket);
+        List<Media> iterated = new ArrayList<>();
+        iterator.forEachRemaining(pair -> iterated.add(pair.getFirst()));
+
+        assertThat(iterated).extracting(Media::getId)
+                .containsExactly(first.getId(), second.getId(), third.getId());
+        assertThat(iterator.hasNext()).isFalse();
+        assertThat(bucketLocationRepository.findById(failing.getId())).get()
+                .extracting(BucketLocationEntity::getState).isEqualTo(LocationState.CORRUPT);
+    }
+
+    @Test
     void iteratorMidStreamIoFailureResumesAtNextPhysicalEntryOnHealthyReplica() throws IOException {
         archiveConfig.getArchives().set(0, archive(true));
         Media first = Media.builder().type(MediaType.COMPLEX).build();
@@ -827,6 +859,49 @@ class FSMediaServiceImplTest {
         assertThat(bucket.getSize()).isEqualTo(CONTENT.length + OTHER_CONTENT.length);
         assertThat(service.getContent(first.getId())).isEqualTo(CONTENT);
         assertThat(service.getContent(second.getId())).isEqualTo(OTHER_CONTENT);
+    }
+
+    @Test
+    void allReplicaCloseFailureDuringRollbackStaysActiveAndRecoversCommittedMedia() {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media committed = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, committed, CONTENT);
+        UUID bucketId = mediaRepository.findById(committed.getId()).orElseThrow().getBucketId();
+        disk1.archiveFailure = ArchiveFailure.CLOSE;
+        disk2.archiveFailure = ArchiveFailure.CLOSE;
+        doAnswer(invocation -> {
+            org.mockito.Mockito.reset(bucketRepository);
+            throw new IllegalStateException("Injected append persistence failure");
+        }).when(bucketRepository).save(org.mockito.ArgumentMatchers.argThat(
+                bucket -> bucket.getId().equals(bucketId)));
+        Media rolledBack = Media.builder().type(MediaType.COMPLEX).build();
+
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID, rolledBack, OTHER_CONTENT))
+                .isInstanceOf(RuntimeException.class);
+        disk1.archiveFailure = null;
+        disk2.archiveFailure = null;
+
+        assertThat(bucketRepository.findById(bucketId)).get().satisfies(bucket -> {
+            assertThat(bucket.getState()).isEqualTo(BucketState.ACTIVE);
+            assertThat(bucket.getSealedAt()).isNull();
+            assertThat(bucket.getMediaCount()).isOne();
+        });
+        assertThat(activeBucketManager.hasOpenStreams(bucketId)).isTrue();
+        assertThat(mediaRepository.findAll()).extracting(MediaEntity::getId).containsExactly(committed.getId());
+
+        activeBucketManager.closeBucket(bucketId);
+        assertThat(activeBucketManager.hasOpenStreams(bucketId)).isFalse();
+        assertThat(bucketRepository.findById(bucketId)).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.ACTIVE);
+
+        zipRecoveryService.recoverActiveBuckets();
+
+        assertThat(bucketRepository.findById(bucketId)).get().satisfies(bucket -> {
+            assertThat(bucket.getState()).isEqualTo(BucketState.SEALED);
+            assertThat(bucket.getSealedAt()).isNotNull();
+            assertThat(bucket.getMediaCount()).isOne();
+        });
+        assertThat(service.getContent(committed.getId())).isEqualTo(CONTENT);
     }
 
     @Test

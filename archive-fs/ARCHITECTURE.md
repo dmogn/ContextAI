@@ -183,9 +183,9 @@ Media больше `size-limit-for-separated-file` сохраняется как
 
 Reservation рассчитывается отдельно для каждой реплики по фактическому текущему ZIP offset, физическому числу attempted entries и консервативной deflate-границе содержимого. Счётчик увеличивается до `putArchiveEntry` и не уменьшается после ошибки записи или rollback БД, поэтому частичные и невидимые в метаданных Media entries также резервируют место. Он включает local/central headers, 32-byte имя, classic descriptor 16 bytes либо ZIP64 descriptor 24 bytes, local ZIP64 extra 20 bytes, центральный ZIP64 extra 28 bytes на каждую запись и EOCD 22 bytes. Central extra резервируется всегда; local extra и ZIP64 descriptor — при размере содержимого или его compression bound `>= 0xFFFFFFFF`. При `entries >= 0xFFFF` или central directory offset `>= 0xFFFFFFFF` дополнительно резервируются ZIP64 EOCD 56 bytes и locator 20 bytes. После flush проверка finalization повторяется по фактическому central directory offset.
 
-Bucket получает `SEALED` только после успешного закрытия хотя бы одной реплики и сохранения состояния в БД. Если закрытие всех реплик завершилось ошибкой, их streams сохраняются для retry, а bucket остаётся `ACTIVE` с пустым `sealedAt`. Ошибка persistence возвращает in-memory bucket в `ACTIVE`; retry использует признак уже успешного физического закрытия и не переоткрывает освобождённые streams.
+Bucket получает `SEALED` только после успешного закрытия хотя бы одной реплики и сохранения состояния в БД. Если закрытие всех реплик завершилось ошибкой, их streams сохраняются для retry, а bucket остаётся `ACTIVE` с пустым `sealedAt`. Ошибка persistence возвращает in-memory bucket в `ACTIVE`; retry использует признак уже успешного физического закрытия и не переоткрывает освобождённые streams. Rollback после удаления bucket из active-реестра восстанавливает `SEALED` только при наличии фактически закрытой реплики; иначе сохраняет `ACTIVE`, pending ownership и возможность последующих retry/recovery вместе с ранее committed Media.
 
-После частичного sealing failed streams остаются во владении менеджера в отдельном pending-реестре. Повторное закрытие, scheduler, shutdown и закрытие перед чтением/maintenance продолжают disposal через исходный output stream, поскольку повторный `ZipArchiveOutputStream.close()` может быть no-op. Успешный retry проверяет существующий ZIP, сохраняет `MISSING` для удалённого файла, освобождает ресурсы и изменяет только location cleanup metadata: состояние `SEALED` и исходный `sealedAt` bucket не перезаписываются. Пока close продолжает падать, ошибка возвращается вызывающему, а ресурсы остаются доступными для следующего retry.
+После частичного sealing failed streams остаются во владении менеджера в отдельном pending-реестре. Повторное закрытие, scheduler, shutdown и закрытие перед чтением/maintenance продолжают disposal через исходный output stream, поскольку повторный `ZipArchiveOutputStream.close()` может быть no-op. Успешный retry проверяет существующий ZIP, сохраняет `MISSING` для удалённого файла, освобождает ресурсы и изменяет только location cleanup metadata: состояние `SEALED` и исходный `sealedAt` bucket не перезаписываются. Пока close продолжает падать, ошибка возвращается вызывающему, а ресурсы остаются доступными для следующего retry. Закрытие Archive сначала обрабатывает active bucket, затем пытается освободить все текущие и новые pending candidates; ошибки нескольких candidates агрегируются, а maintenance не начинается с открытыми owned streams.
 
 Перед чтением bucket и перед maintenance, требующим закрытый ZIP, bucket закрывается на всех доступных репликах. После этого он остаётся `SEALED`; чтение не переоткрывает его для записи.
 
@@ -199,7 +199,7 @@ Bucket получает `SEALED` только после успешного за
 
 Для нескольких `AVAILABLE` location применяется round-robin. При ошибке чтения или checksum location помечается `CORRUPT`, после чего пробуются другие реплики. Если ни одна реплика не вернула корректные байты, выбрасывается исключение с исходными причинами.
 
-`findById` читает только метаданные и не закрывает bucket. `mediaIteratorInNaturalOrder` закрывает bucket, читает ZIP через `InputNaturalOrderIterator`, сопоставляет имя записи с Media и закрывает ресурсы при исчерпании или ошибке. Unknown/orphan entries пропускаются без порчи location. Повторная известная ZIP entry считается ошибкой реплики и вызывает failover; после переключения iterator пропускает orphans и reconciliation по уже возвращённым known entries исключает повторную выдачу Media.
+`findById` читает только метаданные и не закрывает bucket. `mediaIteratorInNaturalOrder` закрывает bucket, читает ZIP через `InputNaturalOrderIterator`, сопоставляет имя записи с Media и закрывает ресурсы при исчерпании или ошибке. Unknown/orphan entries пропускаются без порчи location. Повторная известная ZIP entry считается ошибкой реплики и вызывает failover; clean EOF принимается только после обнаружения всех known entries из БД, поэтому валидный усечённый ZIP помечается `CORRUPT` и iterator переключается на полную реплику. После переключения iterator пропускает orphans и reconciliation по уже возвращённым known entries исключает повторную выдачу Media; терминальная ошибка выбрасывается после исчерпания candidates.
 
 ## 7. Потокобезопасность
 
@@ -240,7 +240,7 @@ Bucket получает `SEALED` только после успешного за
 
 Удаление неизвестного standalone-файла или ZIP выполняется при `delete-orphans`. Удаление неизвестных ZIP entries дополнительно требует `open-archives` и выполняется пересборкой во временный ZIP с заменой через `ATOMIC_MOVE` либо обычный fallback. Без `open-archives` содержимое известного ZIP не изменяется.
 
-При чтении и проверке checksum состояния location актуализируются. Repair сначала создаёт полную новую копию, проверяет её и лишь затем переводит location в `AVAILABLE`.
+При чтении и проверке checksum состояния location актуализируются. Repair сначала создаёт полную новую копию, проверяет её и лишь затем переводит location в `AVAILABLE`. После ZIP repair и пересборки для удаления orphan entries фактические local entries повторно считаются, а результат сохраняется в `physical_entry_count` изменённой location.
 
 ### 9.2 Rewrite
 
@@ -252,7 +252,7 @@ Bucket получает `SEALED` только после успешного за
 
 Для отдельного Media перемещается его файл; для ZIP перемещается весь bucket. При зеркалировании перемещается только реплика с переполненного Storage, а цель не может уже содержать другую реплику того же объекта.
 
-Порядок перемещения: скопировать и проверить новый файл, обновить location в БД, удалить старый файл. Старый файл, оставшийся после сбоя, удаляется как orphan последующей inventory.
+Порядок перемещения: скопировать и проверить новый файл, обновить location в БД, удалить старый файл. Для ZIP новая location получает `physical_entry_count`, посчитанный по фактическим local entries назначения. Старый файл, оставшийся после сбоя, удаляется как orphan последующей inventory.
 
 ## 10. Конфигурация
 

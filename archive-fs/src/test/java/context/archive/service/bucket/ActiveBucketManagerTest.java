@@ -434,6 +434,59 @@ class ActiveBucketManagerTest {
     }
 
     @Test
+    void closeForArchiveDrainsPendingCreatedByActiveClose() {
+        archiveConfig.getArchives().get(0).setMirroringEnabled(true);
+        CloseFailingStorage first = new CloseFailingStorage("archive-active-pending-disk1");
+        CloseFailingStorage second = new CloseFailingStorage("archive-active-pending-disk2");
+        first.failCloseOnce = true;
+        second.failClose = false;
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(2), anyLong()))
+                .thenReturn(List.of(first, second));
+        byte[] content = "archive-active-pending".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        BucketEntity bucket = manager.append(ARCHIVE_ID, media(content), content);
+
+        manager.closeForArchive(ARCHIVE_ID);
+
+        assertThat(manager.hasOpenStreams(bucket.getId())).isFalse();
+        assertThat(first.openHandleCount()).isZero();
+        assertThat(second.openHandleCount()).isZero();
+        assertThat(bucketRepository.findById(bucket.getId())).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+    }
+
+    @Test
+    void closeForArchiveAttemptsEveryPendingAndAggregatesFailures() {
+        archiveConfig.getArchives().get(0).setMirroringEnabled(true);
+        CloseFailingStorage first = new CloseFailingStorage("archive-pending-first");
+        CloseFailingStorage second = new CloseFailingStorage("archive-pending-second");
+        CloseFailingStorage firstHealthy = new CloseFailingStorage("archive-pending-first-healthy");
+        CloseFailingStorage secondHealthy = new CloseFailingStorage("archive-pending-second-healthy");
+        firstHealthy.failClose = false;
+        secondHealthy.failClose = false;
+        when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(2), anyLong()))
+                .thenReturn(List.of(first, firstHealthy), List.of(second, secondHealthy));
+        byte[] content = "archive-multi-pending".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        BucketEntity firstBucket = manager.append(ARCHIVE_ID, media(content), content);
+        manager.closeBucket(firstBucket.getId());
+        BucketEntity secondBucket = manager.append(ARCHIVE_ID, media(content), content);
+        manager.closeBucket(secondBucket.getId());
+
+        Throwable failure = org.assertj.core.api.Assertions.catchThrowable(() -> manager.closeForArchive(ARCHIVE_ID));
+        int firstAttempts = first.closeAttempts;
+        int secondAttempts = second.closeAttempts;
+        first.failClose = false;
+        second.failClose = false;
+        manager.closeForArchive(ARCHIVE_ID);
+
+        assertThat(failure).isInstanceOf(java.io.UncheckedIOException.class);
+        assertThat(failure.getSuppressed()).hasSize(1);
+        assertThat(firstAttempts).isEqualTo(2);
+        assertThat(secondAttempts).isEqualTo(2);
+        assertThat(manager.hasOpenStreams(firstBucket.getId())).isFalse();
+        assertThat(manager.hasOpenStreams(secondBucket.getId())).isFalse();
+    }
+
+    @Test
     void closeSaveFailureRestoresActiveStateAndAllowsSealingRetry() {
         when(storageRegistry.selectWriteStorages(eq(ARCHIVE_ID), eq(1), anyLong()))
                 .thenReturn(List.of(disk2));
@@ -472,6 +525,8 @@ class ActiveBucketManagerTest {
     private final class CloseFailingStorage extends StorageService {
 
         private volatile boolean failClose = true;
+        private boolean failCloseOnce;
+        private int closeAttempts;
         private int opened;
         private int closed;
 
@@ -486,7 +541,11 @@ class ActiveBucketManagerTest {
             return new FilterOutputStream(output) {
                 @Override
                 public void close() throws IOException {
+                    closeAttempts++;
                     if (failClose) {
+                        if (failCloseOnce) {
+                            failClose = false;
+                        }
                         throw new IOException("Injected close failure");
                     }
                     super.close();

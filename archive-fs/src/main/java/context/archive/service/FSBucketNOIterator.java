@@ -108,6 +108,12 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
                 }
                 Optional<Pair<String, byte[]>> entry = input.next();
                 if (entry.isEmpty()) {
+                    if (!seenKnownEntries.equals(mediaByEntry.keySet())) {
+                        Set<String> missing = new HashSet<>(mediaByEntry.keySet());
+                        missing.removeAll(seenKnownEntries);
+                        throw new IOException("ZIP is missing media entries " + missing
+                                + " in bucket " + bucketId + replicaDescription());
+                    }
                     close();
                     return false;
                 }

@@ -156,6 +156,10 @@ final class ActiveBucket {
         return !streams.isEmpty();
     }
 
+    synchronized boolean hasSealedReplica() {
+        return closeSucceeded;
+    }
+
     private List<IOException> closeOwnedReplicas() {
         List<IOException> failures = new ArrayList<>();
         for (String storageName : new ArrayList<>(streams.keySet())) {

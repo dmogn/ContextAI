@@ -220,6 +220,8 @@ class ArchiveMaintenanceServiceTest {
         assertThat(report.updated()).isEqualTo(1);
         assertThat(report.skipped()).isZero();
         assertThat(zipEntries(location)).containsExactly(FilePathStrategy.entryName(mediaId));
+        assertThat(bucketLocationRepository.findById(location.getId())).get()
+                .extracting(BucketLocationEntity::getPhysicalEntryCount).isEqualTo(1L);
         try (ZipFile zip = new ZipFile(disk1.file(location.getFilePath()))) {
             assertThat(zip.getInputStream(zip.getEntry(FilePathStrategy.entryName(mediaId))).readAllBytes())
                     .isEqualTo(CONTENT);
@@ -344,6 +346,7 @@ class ArchiveMaintenanceServiceTest {
         BucketLocationEntity repaired = bucketLocationRepository
                 .findById(new LocationId(bucketId, "disk2")).orElseThrow();
         assertThat(repaired.getState()).isEqualTo(LocationState.AVAILABLE);
+        assertThat(repaired.getPhysicalEntryCount()).isEqualTo(2L);
         try (ZipFile zip = new ZipFile(disk2.file(repaired.getFilePath()))) {
             assertThat(zip.size()).isEqualTo(2);
         }
@@ -466,6 +469,7 @@ class ArchiveMaintenanceServiceTest {
         BucketLocationEntity moved = bucketLocationRepository
                 .findById(new LocationId(bucketId, "disk3")).orElseThrow();
         assertThat(moved.getFilePath()).isEqualTo(source.getFilePath());
+        assertThat(moved.getPhysicalEntryCount()).isEqualTo(2L);
         assertThat(Files.exists(disk1.file(source.getFilePath()).toPath())).isFalse();
         try (ZipFile zip = new ZipFile(disk3.file(moved.getFilePath()))) {
             assertThat(zip.size()).isEqualTo(2);

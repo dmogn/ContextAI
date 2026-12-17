@@ -328,6 +328,7 @@ public class ArchiveMaintenanceService {
             if (options.openArchives() && options.deleteOrphans() && !orphans.isEmpty()) {
                 rebuildZip(path, orphans);
                 readZip(path, expected, options.verifyChecksums(), false, null);
+                location.setPhysicalEntryCount(countZipEntries(path));
                 result.skipped -= orphans.size();
                 result.updated++;
             }
@@ -460,6 +461,7 @@ public class ArchiveMaintenanceService {
         long size = Files.size(sourcePath);
         ensureTargetCapacity(targetStorage, targetPath, size);
         copyChecked(sourcePath, targetPath, true, path -> readZip(path, expected, true, false, null));
+        target.setPhysicalEntryCount(countZipEntries(targetPath));
     }
 
     private void scanStorage(StorageService storage, Set<Path> expectedPaths, Set<Path> retainedDuplicatePaths,
@@ -697,6 +699,7 @@ public class ArchiveMaintenanceService {
             Path destinationPath = destination.file(source.getFilePath()).toPath();
             copyChecked(sourcePath, destinationPath, false, path -> readZip(path, expected, true, false, null));
             BucketLocationEntity moved = copyBucketLocation(source, destination.getStorage().getName());
+            moved.setPhysicalEntryCount(countZipEntries(destinationPath));
             moveBucketLocation(source, moved);
             bucketLocations.remove(source);
             bucketLocations.add(moved);
@@ -837,6 +840,18 @@ public class ArchiveMaintenanceService {
 
     private static boolean managedEntry(String name) {
         return name.matches("[0-9a-f]{32}");
+    }
+
+    private static long countZipEntries(Path path) throws IOException {
+        long count = 0;
+        try (InputStream file = Files.newInputStream(path);
+             ZipArchiveInputStream input = new ZipArchiveInputStream(file)) {
+            while (input.getNextEntry() != null) {
+                count = Math.incrementExact(count);
+                input.transferTo(OutputStream.nullOutputStream());
+            }
+        }
+        return count;
     }
 
     private static void rebuildZip(Path target, Set<String> removedEntries) throws IOException {
