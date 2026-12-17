@@ -32,6 +32,9 @@
         <module>archive-compress</module>
         <module>archive-api</module>
         <module>archive-fs</module>
+        <module>blockchain-api</module>
+        <module>blockchain-impl</module>
+        <module>context-impl</module>
         <module>model-api</module>
         <module>data-tg</module>
         <module>context-app</module>
