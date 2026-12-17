@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Реализовать требования `archive-fs/README.md` в соответствии с согласованной `archive-fs/ARCHITECTURE.md`.
+**Goal:** Реализовать требования `../README.md` в соответствии с согласованной `doc/ARCHITECTURE.md`.
 
 **Architecture:** Spring Boot/JPA-фасад координирует неизменяемые Media, файловые Storage и активные ZIP-bucket. Метаданные и состояния реплик хранятся в БД; активные bucket, файловый IO, репликация и maintenance разделены на независимо тестируемые компоненты.
 
@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Исходная спецификация: `archive-fs/ARCHITECTURE.md`; S3 и поиск не реализуются.
+- Исходная спецификация: `ARCHITECTURE.md`; S3 и поиск не реализуются.
 - Media immutable; SHA-256; текст строго UTF-8.
 - Активный ZIP закрывается по size/count, `60s` idle, `15m` lifetime, перед чтением и shutdown.
 - Деградированная mirror-запись допустима только после хотя бы одной `AVAILABLE` реплики.
@@ -33,17 +33,17 @@
 - `archive-fs/service/bucket/` — активные ZIP, таймауты и recovery.
 - `archive-fs/service/` — Media/Archive API и maintenance.
 - `archive-fs/resources/db/migration/V1__archive_fs.sql` — полная исходная схема.
-- `archive-fs/src/test/` — unit, H2 integration и concurrency tests.
+- `../src/test` — unit, H2 integration и concurrency tests.
 
 ### Task 1: API и конфигурация
 
 **Files:**
-- Modify: `archive-api/src/main/java/context/archive/service/MediaService.java`
-- Modify: `archive-fs/src/main/java/context/archive/config/ArchiveConfig.java`
-- Modify: `archive-fs/src/main/java/context/archive/config/ConfigArchive.java`
-- Create: `archive-fs/src/main/java/context/archive/config/ArchiveConfigValidator.java`
-- Modify: `archive-fs/pom.xml`
-- Test: `archive-fs/src/test/java/context/archive/config/ArchiveConfigTest.java`
+- Modify: `../../archive-api/src/main/java/context/archive/service/MediaService.java`
+- Modify: `../src/main/java/context/archive/config/ArchiveConfig.java`
+- Modify: `../src/main/java/context/archive/config/ConfigArchive.java`
+- Create: `../src/main/java/context/archive/config/ArchiveConfigValidator.java`
+- Modify: `../pom.xml`
+- Test: `../src/test/java/context/archive/config/ArchiveConfigTest.java`
 
 **Interfaces:**
 - Produces: `ArchiveConfigValidator.validate(ArchiveConfig): void`, `ConfigArchive.isMirroringEnabled()`, `ArchiveConfig.getBucketIdleTimeout()/getBucketMaxLifetime()` как `Duration`.
@@ -93,14 +93,14 @@ Expected: `BUILD SUCCESS`, все config tests PASS.
 ### Task 2: Flyway и JPA-модель
 
 **Files:**
-- Create: `archive-fs/src/main/resources/db/migration/V1__archive_fs.sql`
-- Modify: `archive-fs/src/main/java/context/archive/model/MediaEntity.java`
-- Modify: `archive-fs/src/main/java/context/archive/model/BucketEntity.java`
+- Create: `../src/main/resources/db/migration/V1__archive_fs.sql`
+- Modify: `../src/main/java/context/archive/model/MediaEntity.java`
+- Modify: `../src/main/java/context/archive/model/BucketEntity.java`
 - Delete: `archive-fs/src/main/java/context/archive/model/ArchiveEntity.java`
 - Create: `archive-fs/src/main/java/context/archive/model/{StorageMode,BucketState,LocationState,MaintenanceOperation,MaintenanceStatus}.java`
 - Create: `archive-fs/src/main/java/context/archive/model/{LocationId,MediaLocationEntity,BucketLocationEntity,MaintenanceLogEntity}.java`
 - Create: `archive-fs/src/main/java/context/archive/repository/{BucketRepository,MediaLocationRepository,BucketLocationRepository,MaintenanceLogRepository}.java`
-- Modify: `archive-fs/src/main/java/context/archive/repository/MediaRepository.java`
+- Modify: `../src/main/java/context/archive/repository/MediaRepository.java`
 - Test: `archive-fs/src/test/java/context/archive/repository/ArchiveSchemaTest.java`
 
 **Interfaces:**
@@ -173,10 +173,10 @@ Expected: `BUILD SUCCESS`, Flyway применил `V1__archive_fs.sql`.
 ### Task 3: Файловый IO и выбор Storage
 
 **Files:**
-- Modify: `archive-fs/src/main/java/context/archive/service/io/FilePathStrategy.java`
-- Create: `archive-fs/src/main/java/context/archive/service/io/Checksums.java`
-- Modify: `archive-fs/src/main/java/context/archive/service/io/StorageService.java`
-- Create: `archive-fs/src/main/java/context/archive/service/io/StorageRegistry.java`
+- Modify: `../src/main/java/context/archive/service/io/FilePathStrategy.java`
+- Create: `../src/main/java/context/archive/service/io/Checksums.java`
+- Modify: `../src/main/java/context/archive/service/io/StorageService.java`
+- Create: `../src/main/java/context/archive/service/io/StorageRegistry.java`
 - Test: `archive-fs/src/test/java/context/archive/service/io/StorageServiceTest.java`
 - Test: `archive-fs/src/test/java/context/archive/service/io/StorageRegistryTest.java`
 
@@ -206,7 +206,7 @@ void registrySelectsStorageWithMostRemainingCapacity() {
 }
 ```
 
-Добавить тесты: `replace` через temp-файл, fallback при `AtomicMoveNotSupportedException`, запрет `../`, неизменный файл при ошибке записи, `max-size`, tie round-robin и mirror выбор двух разных Storage.
+Добавить тесты: `replace` через temp-файл, fallback при `AtomicMoveNotSupportedException`, запрет `../..`, неизменный файл при ошибке записи, `max-size`, tie round-robin и mirror выбор двух разных Storage.
 
 - [ ] **Step 2: Запустить IO tests и подтвердить FAIL**
 
@@ -235,11 +235,11 @@ Expected: `BUILD SUCCESS`.
 ### Task 4: Inline и отдельные Media
 
 **Files:**
-- Create: `archive-fs/src/main/java/context/archive/service/MediaMapper.java`
-- Create: `archive-fs/src/main/java/context/archive/service/ArchiveLockManager.java`
-- Modify: `archive-fs/src/main/java/context/archive/service/FSMediaServiceImpl.java`
-- Create: `archive-fs/src/main/java/context/archive/service/ReplicaManager.java`
-- Test: `archive-fs/src/test/java/context/archive/service/FSMediaServiceImplTest.java`
+- Create: `../src/main/java/context/archive/service/MediaMapper.java`
+- Create: `../src/main/java/context/archive/service/ArchiveLockManager.java`
+- Modify: `../src/main/java/context/archive/service/FSMediaServiceImpl.java`
+- Create: `../src/main/java/context/archive/service/ReplicaManager.java`
+- Test: `../src/test/java/context/archive/service/FSMediaServiceImplTest.java`
 
 **Interfaces:**
 - Consumes: Tasks 1–3.
@@ -292,15 +292,15 @@ Expected: `BUILD SUCCESS` для inline/file scenarios.
 ### Task 5: Активные ZIP и Bucket API
 
 **Files:**
-- Create: `archive-fs/src/main/java/context/archive/service/bucket/ActiveBucketManager.java`
-- Create: `archive-fs/src/main/java/context/archive/service/bucket/ActiveBucket.java`
-- Modify: `archive-fs/src/main/java/context/archive/service/FSMediaServiceImpl.java`
-- Modify: `archive-fs/src/main/java/context/archive/service/FSBucketNOIterator.java`
-- Modify: `archive-fs/src/main/java/context/archive/service/FSArchiveServiceImpl.java`
+- Create: `../src/main/java/context/archive/service/bucket/ActiveBucketManager.java`
+- Create: `../src/main/java/context/archive/service/bucket/ActiveBucket.java`
+- Modify: `../src/main/java/context/archive/service/FSMediaServiceImpl.java`
+- Modify: `../src/main/java/context/archive/service/FSBucketNOIterator.java`
+- Modify: `../src/main/java/context/archive/service/FSArchiveServiceImpl.java`
 - Delete: `archive-fs/src/main/java/context/archive/service/FSChannelOutput.java`
 - Test: `archive-fs/src/test/java/context/archive/service/bucket/ActiveBucketManagerTest.java`
-- Test: `archive-fs/src/test/java/context/archive/service/FSArchiveServiceImplTest.java`
-- Modify: `archive-fs/src/test/java/context/archive/service/FSMediaServiceImplTest.java`
+- Test: `../src/test/java/context/archive/service/FSArchiveServiceImplTest.java`
+- Modify: `../src/test/java/context/archive/service/FSMediaServiceImplTest.java`
 
 **Interfaces:**
 - Produces: `ActiveBucketManager.append(UUID, MediaEntity, byte[]): BucketEntity`, `closeBucket(UUID): void`, `closeForArchive(UUID): void`, `closeAll(): void`.
@@ -344,8 +344,8 @@ Expected: `BUILD SUCCESS`.
 ### Task 6: Таймауты, shutdown и recovery
 
 **Files:**
-- Modify: `archive-fs/src/main/java/context/archive/service/bucket/ActiveBucketManager.java`
-- Create: `archive-fs/src/main/java/context/archive/service/bucket/ZipRecoveryService.java`
+- Modify: `../src/main/java/context/archive/service/bucket/ActiveBucketManager.java`
+- Create: `../src/main/java/context/archive/service/bucket/ZipRecoveryService.java`
 - Test: `archive-fs/src/test/java/context/archive/service/bucket/ZipRecoveryServiceTest.java`
 - Modify: `archive-fs/src/test/java/context/archive/service/bucket/ActiveBucketManagerTest.java`
 
@@ -411,8 +411,8 @@ Expected: `BUILD SUCCESS`.
 
 **Files:**
 - Create: `archive-fs/src/main/java/context/archive/service/maintenance/{InventoryOptions,MaintenanceReport,MaintenanceError}.java`
-- Create: `archive-fs/src/main/java/context/archive/service/maintenance/ArchiveMaintenanceService.java`
-- Create: `archive-fs/src/main/java/context/archive/service/maintenance/MaintenanceLogger.java`
+- Create: `../src/main/java/context/archive/service/maintenance/ArchiveMaintenanceService.java`
+- Create: `../src/main/java/context/archive/service/maintenance/MaintenanceLogger.java`
 - Test: `archive-fs/src/test/java/context/archive/service/maintenance/ArchiveMaintenanceServiceTest.java`
 
 **Interfaces:**
@@ -467,7 +467,7 @@ Expected: `BUILD SUCCESS`.
 
 **Files:**
 - Create: `archive-fs/src/test/java/context/archive/service/ArchiveConcurrencyTest.java`
-- Modify: `archive-fs/ARCHITECTURE.md`
+- Modify: `ARCHITECTURE.md`
 - Verify: все production files предыдущих tasks.
 
 **Interfaces:**
@@ -506,7 +506,7 @@ Expected: PASS; при race получить конкретный stack trace и
 
 - [ ] **Step 3: Обновить документацию по фактическим API**
 
-Сверить `archive-fs/ARCHITECTURE.md` с реализованными именами properties, сигнатурами, состояниями и maintenance reports. Исправить только расхождения с кодом; принятые решения не менять без нового согласования.
+Сверить `ARCHITECTURE.md` с реализованными именами properties, сигнатурами, состояниями и maintenance reports. Исправить только расхождения с кодом; принятые решения не менять без нового согласования.
 
 - [ ] **Step 4: Выполнить модульную проверку**
 
