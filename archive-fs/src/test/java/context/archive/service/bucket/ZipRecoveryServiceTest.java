@@ -207,6 +207,24 @@ class ZipRecoveryServiceTest {
     }
 
     @Test
+    void recoveryKeepsNonexistentReplicaMissing() throws IOException {
+        BucketEntity bucket = activeBucket();
+        BucketLocationEntity existing = location(bucket, disk1);
+        BucketLocationEntity nonexistent = location(bucket, disk2);
+        UUID mediaId = UUID.randomUUID();
+        media(bucket, mediaId, CONTENT);
+        writeZip(path(existing), entries(entry(mediaId), CONTENT));
+        nonexistent.setState(LocationState.MISSING);
+        bucketLocationRepository.saveAndFlush(nonexistent);
+
+        recovery.recoverActiveBuckets();
+
+        assertThat(locationState(existing)).isEqualTo(LocationState.AVAILABLE);
+        assertThat(locationState(nonexistent)).isEqualTo(LocationState.MISSING);
+        assertThat(path(nonexistent)).doesNotExist();
+    }
+
+    @Test
     void checksumMismatchWithoutValidSourceFailsStartupAndMarksReplicaCorrupt() throws IOException {
         BucketEntity bucket = activeBucket();
         BucketLocationEntity location = location(bucket, disk1);

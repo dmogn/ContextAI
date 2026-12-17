@@ -43,6 +43,7 @@ import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -53,6 +54,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -127,6 +129,12 @@ class FSMediaServiceImplTest {
     private FSMediaServiceImpl service;
     @Autowired
     private ReplicaManager replicaManager;
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+    @Autowired
+    private ArchiveLockManager archiveLockManager;
+    @Autowired
+    private Clock clock;
 
     @MockitoBean
     private StorageRegistry storageRegistry;
@@ -560,6 +568,49 @@ class FSMediaServiceImplTest {
     }
 
     @Test
+    void iteratorMissingFirstEntryRejectsReplicaBeforeFailover() throws IOException {
+        assertMissingEntryReplicaFailsOver(0);
+    }
+
+    @Test
+    void iteratorMissingMiddleEntryRejectsReplicaBeforeFailover() throws IOException {
+        assertMissingEntryReplicaFailsOver(1);
+    }
+
+    private void assertMissingEntryReplicaFailsOver(int missingIndex) throws IOException {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media first = Media.builder().type(MediaType.COMPLEX).build();
+        Media second = Media.builder().type(MediaType.COMPLEX).build();
+        Media third = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, first, CONTENT);
+        service.saveContent(ARCHIVE_ID, second, OTHER_CONTENT);
+        service.saveContent(ARCHIVE_ID, third, CONTENT);
+        UUID bucketId = mediaRepository.findById(first.getId()).orElseThrow().getBucketId();
+        activeBucketManager.closeBucket(bucketId);
+        List<BucketLocationEntity> locations = replicaManager.readBucketLocations(bucketId);
+        BucketLocationEntity healthy = locations.get(0);
+        BucketLocationEntity failing = locations.get(1);
+        List<Map.Entry<String, byte[]>> entries = readZipEntries(failing);
+        entries.remove(missingIndex);
+        writeZipEntries(failing, entries);
+        Bucket bucket = service.getBucketMetadata(bucketId).orElseThrow();
+        Iterator<org.springframework.data.util.Pair<Media, byte[]>> iterator =
+                service.mediaIteratorInNaturalOrder(bucket);
+        List<Media> iterated = new ArrayList<>();
+
+        assertThatCode(() -> iterator.forEachRemaining(pair -> iterated.add(pair.getFirst())))
+                .doesNotThrowAnyException();
+
+        assertThat(iterated).extracting(Media::getId)
+                .containsExactly(first.getId(), second.getId(), third.getId());
+        assertThat(iterator.hasNext()).isFalse();
+        assertThat(bucketLocationRepository.findById(failing.getId())).get()
+                .extracting(BucketLocationEntity::getState).isEqualTo(LocationState.CORRUPT);
+        assertThat(bucketLocationRepository.findById(healthy.getId())).get()
+                .extracting(BucketLocationEntity::getState).isEqualTo(LocationState.AVAILABLE);
+    }
+
+    @Test
     void iteratorMidStreamIoFailureResumesAtNextPhysicalEntryOnHealthyReplica() throws IOException {
         archiveConfig.getArchives().set(0, archive(true));
         Media first = Media.builder().type(MediaType.COMPLEX).build();
@@ -902,6 +953,51 @@ class FSMediaServiceImplTest {
             assertThat(bucket.getMediaCount()).isOne();
         });
         assertThat(service.getContent(committed.getId())).isEqualTo(CONTENT);
+    }
+
+    @Test
+    void restartAfterAllFailedRollbackRecoversExistingMissingLocationsWithoutPendingCleanup() {
+        archiveConfig.getArchives().set(0, archive(true));
+        Media committed = Media.builder().type(MediaType.COMPLEX).build();
+        service.saveContent(ARCHIVE_ID, committed, CONTENT);
+        UUID bucketId = mediaRepository.findById(committed.getId()).orElseThrow().getBucketId();
+        disk1.archiveFailure = ArchiveFailure.CLOSE;
+        disk2.archiveFailure = ArchiveFailure.CLOSE;
+        doAnswer(invocation -> {
+            org.mockito.Mockito.reset(bucketRepository);
+            throw new IllegalStateException("Injected append persistence failure");
+        }).when(bucketRepository).save(org.mockito.ArgumentMatchers.argThat(
+                bucket -> bucket.getId().equals(bucketId)));
+
+        assertThatThrownBy(() -> service.saveContent(ARCHIVE_ID,
+                Media.builder().type(MediaType.COMPLEX).build(), OTHER_CONTENT))
+                .isInstanceOf(RuntimeException.class);
+        disk1.archiveFailure = null;
+        disk2.archiveFailure = null;
+        assertThat(bucketRepository.findById(bucketId)).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.ACTIVE);
+        assertThat(bucketLocationRepository.findByIdObjectIdOrderByIdStorageNameAsc(bucketId))
+                .allSatisfy(location -> {
+                    assertThat(location.getState()).isEqualTo(LocationState.MISSING);
+                    assertThat(Files.exists(storageRegistry.storage(ARCHIVE_ID, location.getId().getStorageName())
+                            .file(location.getFilePath()).toPath())).isTrue();
+                });
+
+        ActiveBucketManager restartedManager = new ActiveBucketManager(archiveConfig, bucketRepository,
+                bucketLocationRepository, storageRegistry, transactionManager, archiveLockManager, clock);
+        ZipRecoveryService restartedRecovery = new ZipRecoveryService(archiveConfig, bucketRepository,
+                bucketLocationRepository, mediaRepository, storageRegistry, restartedManager, archiveLockManager, clock);
+        assertThatCode(restartedRecovery::recoverActiveBuckets).doesNotThrowAnyException();
+
+        assertThat(activeBucketManager.hasOpenStreams(bucketId)).isTrue();
+        assertThat(bucketRepository.findById(bucketId)).get()
+                .extracting(BucketEntity::getState).isEqualTo(BucketState.SEALED);
+        assertThat(bucketLocationRepository.findByIdObjectIdOrderByIdStorageNameAsc(bucketId))
+                .allSatisfy(location -> assertThat(location.getState()).isEqualTo(LocationState.AVAILABLE));
+        FSMediaServiceImpl restartedService = new FSMediaServiceImpl(archiveConfig, mediaRepository,
+                mediaLocationRepository, bucketRepository, new MediaMapper(), archiveLockManager, replicaManager,
+                restartedManager, transactionManager);
+        assertThat(restartedService.getContent(committed.getId())).isEqualTo(CONTENT);
     }
 
     @Test

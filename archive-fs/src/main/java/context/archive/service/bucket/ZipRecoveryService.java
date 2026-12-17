@@ -128,14 +128,17 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         RecoveredReplica source = null;
 
         for (BucketLocationEntity location : locations) {
-            if (location.getState() == LocationState.MISSING) {
-                continue;
-            }
             RecoveredReplica replica = new RecoveredReplica(location);
             replicas.put(location.getId(), replica);
             try {
                 StorageService storage = storageRegistry.storage(bucket.getArchiveId(), storageName(location));
                 replica.path = storage.file(location.getFilePath()).toPath();
+                if (!Files.exists(replica.path)) {
+                    replica.missing = true;
+                    location.setState(LocationState.MISSING);
+                    location.setLastCheckedAt(LocalDateTime.now(clock));
+                    continue;
+                }
                 recover(replica.path);
                 replica.recovered = true;
                 location.setPhysicalEntryCount(countEntries(replica.path));
@@ -152,7 +155,9 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         if (source == null) {
             LocalDateTime checkedAt = LocalDateTime.now(clock);
             for (RecoveredReplica replica : replicas.values()) {
-                replica.location.setState(LocationState.CORRUPT);
+                if (!replica.missing) {
+                    replica.location.setState(LocationState.CORRUPT);
+                }
                 replica.location.setLastCheckedAt(checkedAt);
             }
             bucketLocationRepository.saveAll(replicas.values().stream().map(replica -> replica.location).toList());
@@ -173,6 +178,11 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         for (BucketLocationEntity location : locations) {
             RecoveredReplica replica = replicas.get(location.getId());
             if (replica != null && replica.valid) {
+                continue;
+            }
+            if (replica != null && replica.missing) {
+                location.setState(LocationState.MISSING);
+                location.setLastCheckedAt(checkedAt);
                 continue;
             }
             try {
@@ -306,6 +316,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         private Path path;
         private boolean recovered;
         private boolean valid;
+        private boolean missing;
 
         private RecoveredReplica(BucketLocationEntity location) {
             this.location = location;

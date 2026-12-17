@@ -32,12 +32,15 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.zip.ZipFile;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW;
@@ -301,15 +304,41 @@ public class FSMediaServiceImpl implements MediaService {
         ArchiveLockManager.ArchiveLockHandle lock = archiveLockManager.lockArchiveForIterator(entity.getArchiveId());
         try {
             activeBucketManager.closeBucket(bucket.getId());
+            Set<String> expectedEntries = new HashSet<>();
+            for (MediaEntity media : mediaRepository.findByBucketIdOrderById(bucket.getId())) {
+                expectedEntries.add(FilePathStrategy.entryName(media.getId()));
+            }
             return new FSBucketNOIterator(bucket, mediaRepository, mediaMapper,
                     replicaManager.readBucketLocations(bucket.getId()),
-                    location -> new ArchiveFactory().initInputNaturalOrderIterator(
-                            ArchiveFactory.ArchiveImplementation.ZIP, replicaManager.bucketFile(location)),
+                    location -> openBucketIterator(location, expectedEntries),
                     replicaManager::markCorrupt, archiveConfig.isVerifyChecksum(), lock);
         } catch (RuntimeException | Error e) {
             lock.close();
             throw e;
         }
+    }
+
+    private InputNaturalOrderIterator openBucketIterator(BucketLocationEntity location, Set<String> expectedEntries) {
+        UUID bucketId = location.getId().getObjectId();
+        try (ZipFile zip = new ZipFile(replicaManager.bucketFile(location))) {
+            Set<String> names = new HashSet<>();
+            var entries = zip.entries();
+            while (entries.hasMoreElements()) {
+                String name = entries.nextElement().getName();
+                if (!names.add(name)) {
+                    throw new IOException("Duplicate ZIP entry " + name + " in bucket " + bucketId);
+                }
+            }
+            Set<String> missing = new HashSet<>(expectedEntries);
+            missing.removeAll(names);
+            if (!missing.isEmpty()) {
+                throw new IOException("ZIP is missing media entries " + missing + " in bucket " + bucketId);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot validate ZIP entries for bucket " + bucketId, e);
+        }
+        return new ArchiveFactory().initInputNaturalOrderIterator(
+                ArchiveFactory.ArchiveImplementation.ZIP, replicaManager.bucketFile(location));
     }
 
     private BucketEntity bucketEntity(UUID bucketId) {
