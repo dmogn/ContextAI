@@ -231,10 +231,12 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                     continue;
                 }
                 byte[] content = input.readAllBytes();
+                if (!found.add(entry.getName())) {
+                    throw new IOException("Duplicate media entry " + entry.getName() + " in " + archive);
+                }
                 if (archiveConfig.isVerifyChecksum() && !Checksums.matches(content, media.getChecksum())) {
                     throw new IOException("Checksum mismatch for media " + media.getId() + " in " + archive);
                 }
-                found.add(entry.getName());
             }
         }
         if (!found.equals(expectedMedia.keySet())) {

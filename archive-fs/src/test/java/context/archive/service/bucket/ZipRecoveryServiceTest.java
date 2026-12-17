@@ -188,6 +188,42 @@ class ZipRecoveryServiceTest {
     }
 
     @Test
+    void duplicateKnownEntryIsCorruptAndRepairedFromHealthyReplica() throws IOException {
+        BucketEntity bucket = activeBucket();
+        BucketLocationEntity duplicate = location(bucket, disk1);
+        UUID mediaId = UUID.randomUUID();
+        media(bucket, mediaId, CONTENT);
+        String targetUnknown = entry(UUID.randomUUID());
+        Files.createDirectories(path(duplicate).getParent());
+        try (ZipArchiveOutputStream output = new ZipArchiveOutputStream(Files.newOutputStream(path(duplicate)))) {
+            output.putArchiveEntry(new ZipArchiveEntry(entry(mediaId)));
+            output.write(CONTENT);
+            output.closeArchiveEntry();
+            output.putArchiveEntry(new ZipArchiveEntry(entry(mediaId)));
+            output.write(CONTENT);
+            output.closeArchiveEntry();
+            output.putArchiveEntry(new ZipArchiveEntry(targetUnknown));
+            output.write(OTHER_CONTENT);
+            output.closeArchiveEntry();
+        }
+
+        assertThatIllegalStateException().isThrownBy(recovery::recoverActiveBuckets);
+        assertThat(locationState(duplicate)).isEqualTo(LocationState.CORRUPT);
+
+        BucketLocationEntity healthy = location(bucket, disk2);
+        String sourceUnknown = entry(UUID.randomUUID());
+        writeZip(path(healthy), entries(entry(mediaId), CONTENT, sourceUnknown, CONTENT));
+        recovery.recoverActiveBuckets();
+
+        assertThat(locationState(healthy)).isEqualTo(LocationState.AVAILABLE);
+        assertThat(locationState(duplicate)).isEqualTo(LocationState.AVAILABLE);
+        assertThat(zipEntries(path(duplicate))).containsOnlyKeys(entry(mediaId), sourceUnknown, targetUnknown);
+        assertThat(zipEntries(path(duplicate)).get(entry(mediaId))).isEqualTo(CONTENT);
+        assertThat(zipEntries(path(duplicate)).get(sourceUnknown)).isEqualTo(CONTENT);
+        assertThat(zipEntries(path(duplicate)).get(targetUnknown)).isEqualTo(OTHER_CONTENT);
+    }
+
+    @Test
     void repairOfCorruptLocationPreservesItsCompleteUnknownEntries() throws IOException {
         BucketEntity bucket = activeBucket();
         BucketLocationEntity first = location(bucket, disk1);
