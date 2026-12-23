@@ -20,6 +20,7 @@ import context.archive.service.bucket.ActiveBucketManager;
 import context.archive.service.io.Checksums;
 import context.archive.service.io.FilePathStrategy;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.util.Pair;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -45,6 +46,7 @@ import java.util.zip.ZipFile;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class FSMediaServiceImpl implements MediaService {
@@ -62,27 +64,44 @@ public class FSMediaServiceImpl implements MediaService {
     @Override
     public Optional<Media> findById(UUID mediaId) {
         if (mediaId == null) {
+            log.warn("findById called with null Media id");
             throw new IllegalArgumentException("Media id cannot be null");
         }
-        return mediaRepository.findById(mediaId).map(mediaMapper::toMedia);
+        Optional<Media> result = mediaRepository.findById(mediaId).map(mediaMapper::toMedia);
+        log.trace("findById for {} returned present={}", mediaId, result.isPresent());
+        return result;
     }
 
     @Override
     public void saveContent(UUID archiveId, Media media, byte[] bytes) {
         if (archiveId == null || media == null || bytes == null || media.getType() == null) {
+            log.warn("Rejecting saveContent with null archiveId, media, media type or bytes");
             throw new IllegalArgumentException("Archive id, media, media type and bytes cannot be null");
         }
         ConfigArchive archive = archive(archiveId);
         String text = isText(media.getType()) ? decodeUtf8(media, bytes) : null;
-        withLockedTransaction(archiveId, () -> {
-            saveContent(archive, media, bytes, text);
-            return null;
-        });
+        log.debug("Saving Media for archive {}: id={}, type={}, bytes={}",
+                archiveId, media.getId(), media.getType(), bytes.length);
+        try {
+            withLockedTransaction(archiveId, () -> {
+                saveContent(archive, media, bytes, text);
+                return null;
+            });
+            log.debug("Media {} saved for archive {} (length={}, checksum={})",
+                    media.getId(), archiveId, media.getLength(), media.getChecksum());
+        } catch (IllegalArgumentException e) {
+            log.warn("Saving Media rejected for archive {} and id {}: {}", archiveId, media.getId(), e.getMessage());
+            throw e;
+        } catch (RuntimeException e) {
+            log.error("Saving Media failed for archive {} and id {}", archiveId, media.getId(), e);
+            throw e;
+        }
     }
 
     private void saveContent(ConfigArchive archive, Media media, byte[] bytes, String text) {
         if (media.getId() == null) {
             media.setId(UUID.randomUUID());
+            log.trace("Generated new Media id {} for archive {}", media.getId(), archive.getId());
         }
         media.setLength((long) bytes.length);
         media.setChecksum(Checksums.sha256(bytes));
@@ -93,8 +112,10 @@ public class FSMediaServiceImpl implements MediaService {
         Optional<MediaEntity> existing = mediaRepository.findById(media.getId());
         if (existing.isPresent()) {
             if (existing.get().getChecksum().equals(media.getChecksum())) {
+                log.debug("Idempotent save for existing Media {}: matching checksum", media.getId());
                 return;
             }
+            log.warn("Rejecting immutable Media overwrite for {} with different checksum", media.getId());
             throw new IllegalArgumentException("Media content is immutable: " + media.getId());
         }
 
@@ -104,6 +125,7 @@ public class FSMediaServiceImpl implements MediaService {
             entity.setBodyText(text);
             entity.setStorageMode(StorageMode.INLINE);
             mediaRepository.save(entity);
+            log.debug("Media {} stored INLINE in database", media.getId());
             return;
         }
         if (bytes.length > archiveConfig.getSizeLimitForSeparatedFile()) {
@@ -113,24 +135,31 @@ public class FSMediaServiceImpl implements MediaService {
             List<MediaLocationEntity> locations = replicaManager.writeFile(archive.getId(), entity, bytes);
             mediaRepository.save(entity);
             mediaLocationRepository.saveAll(locations);
+            log.debug("Media {} stored as separate FILE with {} location record(s)", media.getId(), locations.size());
             return;
         }
         media.setBodyText(null);
         entity.setBodyText(null);
         entity.setStorageMode(StorageMode.ZIP);
+        log.debug("Media {} selected for ZIP storage in archive {}", media.getId(), archive.getId());
         BucketEntity bucket = activeBucketManager.append(archive.getId(), entity, bytes);
         entity.setBucketId(bucket.getId());
         mediaRepository.save(entity);
+        log.debug("Media {} assigned to ZIP bucket {}", media.getId(), bucket.getId());
     }
 
     @Override
     public void updateMetadata(Media media) {
         if (media == null || media.getId() == null || media.getType() == null) {
+            log.warn("Rejecting updateMetadata with null media, id or type");
             throw new IllegalArgumentException("Media, media id and media type cannot be null");
         }
-        UUID archiveId = mediaRepository.findById(media.getId())
-                .orElseThrow(() -> new NoSuchElementException("Media not found: " + media.getId()))
-                .getArchiveId();
+        Optional<MediaEntity> lookup = mediaRepository.findById(media.getId());
+        if (lookup.isEmpty()) {
+            log.warn("Cannot update metadata for missing Media {}", media.getId());
+            throw new NoSuchElementException("Media not found: " + media.getId());
+        }
+        UUID archiveId = lookup.get().getArchiveId();
         withLockedTransaction(archiveId, () -> {
             MediaEntity entity = mediaRepository.findById(media.getId())
                     .orElseThrow(() -> new NoSuchElementException("Media not found: " + media.getId()));
@@ -138,6 +167,7 @@ public class FSMediaServiceImpl implements MediaService {
             mediaRepository.save(entity);
             return null;
         });
+        log.debug("Metadata updated for Media {} in archive {}", media.getId(), archiveId);
     }
 
     private <T> T withLockedTransaction(UUID archiveId, Supplier<T> action) {
@@ -150,9 +180,11 @@ public class FSMediaServiceImpl implements MediaService {
             } catch (RuntimeException | Error original) {
                 IllegalStateException failure = activeBucketManager.pollCompletionFailure();
                 if (failure != null) {
+                    log.error("Transaction completion reconciliation failed for archive {}", archiveId, failure);
                     failure.addSuppressed(original);
                     throw failure;
                 }
+                log.debug("Transaction rolled back for archive {}: {}", archiveId, original.getMessage());
                 throw original;
             } finally {
                 activeBucketManager.clearCompletionFailure();
@@ -163,10 +195,14 @@ public class FSMediaServiceImpl implements MediaService {
     @Override
     public byte[] getContent(UUID mediaId) {
         if (mediaId == null) {
+            log.warn("getContent called with null Media id");
             throw new IllegalArgumentException("Media id cannot be null");
         }
         MediaEntity entity = mediaRepository.findById(mediaId)
-                .orElseThrow(() -> new NoSuchElementException("Media not found: " + mediaId));
+                .orElseThrow(() -> {
+                    log.warn("getContent requested for missing Media {}", mediaId);
+                    return new NoSuchElementException("Media not found: " + mediaId);
+                });
         return archiveLockManager.withArchiveLock(entity.getArchiveId(), () -> readContent(
                 mediaRepository.findById(mediaId)
                         .orElseThrow(() -> new NoSuchElementException("Media not found: " + mediaId))));
@@ -175,6 +211,7 @@ public class FSMediaServiceImpl implements MediaService {
     private byte[] readContent(MediaEntity entity) {
         if (entity.getStorageMode() == StorageMode.INLINE) {
             if (entity.getBodyText() == null) {
+                log.error("Inline Media {} has null body_text", entity.getId());
                 throw new IllegalStateException("Inline media has no body: " + entity.getId());
             }
             byte[] bytes = entity.getBodyText().getBytes(UTF_8);
@@ -185,6 +222,7 @@ public class FSMediaServiceImpl implements MediaService {
             return readZipContent(entity);
         }
         if (entity.getStorageMode() != StorageMode.FILE) {
+            log.error("Media {} has unsupported storage mode {}", entity.getId(), entity.getStorageMode());
             throw new IllegalStateException("Unsupported storage mode for media " + entity.getId());
         }
 
@@ -199,9 +237,13 @@ public class FSMediaServiceImpl implements MediaService {
                 return bytes;
             } catch (UncheckedIOException e) {
                 failures.add(e.getCause());
+                log.warn("Reading file replica failed for Media {} on storage {}; trying next replica",
+                        entity.getId(), location.getId().getStorageName(), e);
                 replicaManager.markCorrupt(location);
             } catch (IOException | IllegalArgumentException e) {
                 failures.add(e instanceof IOException ioException ? ioException : new IOException(e));
+                log.warn("Reading or validating file replica failed for Media {} on storage {}; trying next replica",
+                        entity.getId(), location.getId().getStorageName(), e);
                 replicaManager.markCorrupt(location);
             }
         }
@@ -210,6 +252,7 @@ public class FSMediaServiceImpl implements MediaService {
                 : failures.get(0);
         UncheckedIOException failure = new UncheckedIOException("Cannot read media " + entity.getId(), cause);
         failures.stream().skip(1).forEach(failure::addSuppressed);
+        log.error("Cannot read Media {} from any file replica", entity.getId(), failure);
         throw failure;
     }
 
@@ -230,9 +273,13 @@ public class FSMediaServiceImpl implements MediaService {
                 return bytes;
             } catch (UncheckedIOException e) {
                 failures.add(e.getCause());
+                log.warn("Reading ZIP replica failed for Media {} on storage {}; trying next replica",
+                        entity.getId(), location.getId().getStorageName(), e);
                 replicaManager.markCorrupt(location);
             } catch (IOException | IllegalArgumentException e) {
                 failures.add(e instanceof IOException ioException ? ioException : new IOException(e));
+                log.warn("Reading or validating ZIP replica failed for Media {} on storage {}; trying next replica",
+                        entity.getId(), location.getId().getStorageName(), e);
                 replicaManager.markCorrupt(location);
             }
         }
@@ -241,11 +288,13 @@ public class FSMediaServiceImpl implements MediaService {
                 : failures.get(0);
         UncheckedIOException failure = new UncheckedIOException("Cannot read media " + entity.getId(), cause);
         failures.stream().skip(1).forEach(failure::addSuppressed);
+        log.error("Cannot read Media {} from any ZIP replica", entity.getId(), failure);
         throw failure;
     }
 
     private void verifyChecksum(MediaEntity entity, byte[] bytes) {
         if (archiveConfig.isVerifyChecksum() && !Checksums.matches(bytes, entity.getChecksum())) {
+            log.error("Inline checksum mismatch for Media {}", entity.getId());
             throw new IllegalStateException("Inline media checksum mismatch: " + entity.getId());
         }
     }
@@ -254,7 +303,10 @@ public class FSMediaServiceImpl implements MediaService {
         return archiveConfig.getArchives().stream()
                 .filter(archive -> archive.getId().equals(archiveId))
                 .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("Archive is not configured: " + archiveId));
+                .orElseThrow(() -> {
+                    log.warn("Archive {} is not configured for Media operation", archiveId);
+                    return new IllegalArgumentException("Archive is not configured: " + archiveId);
+                });
     }
 
     private static boolean isText(MediaType type) {
@@ -269,6 +321,7 @@ public class FSMediaServiceImpl implements MediaService {
                     .decode(ByteBuffer.wrap(bytes))
                     .toString();
         } catch (CharacterCodingException e) {
+            log.warn("Rejecting non-UTF-8 content for text Media {}", media.getId(), e);
             throw new IllegalArgumentException("Media text is not valid UTF-8: " + media.getId(), e);
         }
     }
@@ -276,16 +329,20 @@ public class FSMediaServiceImpl implements MediaService {
     @Override
     public Optional<Bucket> getMediaChannel(Media media) {
         if (media == null || media.getId() == null) {
+            log.warn("getMediaChannel called with null media or id");
             throw new IllegalArgumentException("Media and media id cannot be null");
         }
-        return mediaRepository.findById(media.getId())
+        Optional<Bucket> result = mediaRepository.findById(media.getId())
                 .filter(entity -> entity.getBucketId() != null)
                 .flatMap(entity -> bucketMetadata(entity.getBucketId()));
+        log.trace("getMediaChannel for Media {} returned present={}", media.getId(), result.isPresent());
+        return result;
     }
 
     @Override
     public Optional<Bucket> getBucketMetadata(UUID bucketId) {
         if (bucketId == null) {
+            log.warn("getBucketMetadata called with null bucket id");
             throw new IllegalArgumentException("Bucket id cannot be null");
         }
         return bucketMetadata(bucketId);
@@ -298,9 +355,11 @@ public class FSMediaServiceImpl implements MediaService {
     @Override
     public Iterator<Pair<Media, byte[]>> mediaIteratorInNaturalOrder(Bucket bucket) {
         if (bucket == null || bucket.getId() == null) {
+            log.warn("mediaIteratorInNaturalOrder called with null bucket or id");
             throw new IllegalArgumentException("Bucket and bucket id cannot be null");
         }
         BucketEntity entity = bucketEntity(bucket.getId());
+        log.info("Creating natural-order iterator for bucket {}", bucket.getId());
         ArchiveLockManager.ArchiveLockHandle lock = archiveLockManager.lockArchiveForIterator(entity.getArchiveId());
         try {
             activeBucketManager.closeBucket(bucket.getId());
@@ -313,6 +372,7 @@ public class FSMediaServiceImpl implements MediaService {
                     location -> openBucketIterator(location, expectedEntries),
                     replicaManager::markCorrupt, archiveConfig.isVerifyChecksum(), lock);
         } catch (RuntimeException | Error e) {
+            log.error("Cannot create natural-order iterator for bucket {}", bucket.getId(), e);
             lock.close();
             throw e;
         }
@@ -335,6 +395,8 @@ public class FSMediaServiceImpl implements MediaService {
                 throw new IOException("ZIP is missing media entries " + missing + " in bucket " + bucketId);
             }
         } catch (IOException e) {
+            log.warn("ZIP prevalidation failed for bucket {} on storage {}",
+                    bucketId, location.getId().getStorageName(), e);
             throw new UncheckedIOException("Cannot validate ZIP entries for bucket " + bucketId, e);
         }
         return new ArchiveFactory().initInputNaturalOrderIterator(
@@ -343,6 +405,9 @@ public class FSMediaServiceImpl implements MediaService {
 
     private BucketEntity bucketEntity(UUID bucketId) {
         return bucketRepository.findById(bucketId)
-                .orElseThrow(() -> new NoSuchElementException("Bucket not found: " + bucketId));
+                .orElseThrow(() -> {
+                    log.warn("Bucket {} does not exist for requested operation", bucketId);
+                    return new NoSuchElementException("Bucket not found: " + bucketId);
+                });
     }
 }

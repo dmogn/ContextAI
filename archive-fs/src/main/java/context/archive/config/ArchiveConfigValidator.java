@@ -2,6 +2,7 @@ package context.archive.config;
 
 import context.archive.model.Storage;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.stereotype.Component;
 
@@ -18,6 +19,7 @@ import java.util.UUID;
 
 @Component
 @RequiredArgsConstructor
+@Slf4j
 public class ArchiveConfigValidator implements InitializingBean {
 
     private final ArchiveConfig config;
@@ -25,9 +27,19 @@ public class ArchiveConfigValidator implements InitializingBean {
     @Override
     public void afterPropertiesSet() {
         validate(config);
+        log.info("Archive FS configuration validated: {} archives", config.getArchives().size());
     }
 
     public void validate(ArchiveConfig config) {
+        try {
+            validateConfiguration(config);
+        } catch (IllegalArgumentException e) {
+            log.warn("Invalid archive configuration: {}", e.getMessage());
+            throw e;
+        }
+    }
+
+    private void validateConfiguration(ArchiveConfig config) {
         if (config == null) {
             throw new IllegalArgumentException("config must not be null");
         }
@@ -153,7 +165,9 @@ public class ArchiveConfigValidator implements InitializingBean {
             }
             try {
                 return existingAncestor.toRealPath().resolve(nonexistentSuffix).normalize();
-            } catch (IOException ignored) {
+            } catch (IOException exception) {
+                log.debug("Cannot resolve real storage root {} via ancestor {}; using normalized path",
+                        normalized, existingAncestor, exception);
                 return normalized;
             }
         } catch (InvalidPathException exception) {

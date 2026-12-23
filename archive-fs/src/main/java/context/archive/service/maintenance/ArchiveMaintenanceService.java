@@ -22,6 +22,7 @@ import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageRegistry;
 import context.archive.service.io.StorageService;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream;
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
@@ -59,6 +60,7 @@ import java.util.zip.ZipFile;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class ArchiveMaintenanceService {
 
     private static final Pattern MANAGED_NAME = Pattern.compile(
@@ -96,18 +98,28 @@ public class ArchiveMaintenanceService {
 
     private MaintenanceReport execute(UUID archiveId, MaintenanceOperation operation,
                                       Consumer<ReportBuilder> action) {
+        log.info("Starting maintenance operation {} for archive {}", operation, archiveId);
         archiveLockManager.rejectIfIteratorOwnedByCurrentThread(archiveId);
         return archiveLockManager.withArchiveLock(archiveId, () -> {
             UUID logId = maintenanceLogger.start(archiveId, operation);
             ReportBuilder result = new ReportBuilder();
+            long started = System.nanoTime();
             try {
                 activeBucketManager.closeForArchive(archiveId);
                 action.accept(result);
             } catch (RuntimeException e) {
+                log.error("Maintenance operation {} failed unexpectedly for archive {}", operation, archiveId, e);
                 result.error(null, null, e);
             }
             MaintenanceReport report = result.build();
             maintenanceLogger.finish(logId, report);
+            long durationMs = (System.nanoTime() - started) / 1_000_000;
+            if (report.errors().isEmpty()) {
+                log.info("Maintenance operation {} completed for archive {} in {} ms: {}", operation, archiveId, durationMs, report);
+            } else {
+                log.warn("Maintenance operation {} completed with {} error(s) for archive {} in {} ms: {}",
+                        operation, report.errors().size(), archiveId, durationMs, report);
+            }
             return report;
         });
     }
@@ -213,6 +225,8 @@ public class ArchiveMaintenanceService {
                         .forEach(retainedDuplicatePaths::add);
                 String actualPath = relativePath(storage, selected);
                 if (!actualPath.equals(location.getFilePath())) {
+                    log.info("Inventory actualizes location path for object {} on storage {}: {} -> {}",
+                            location.getId().getObjectId(), storageName, location.getFilePath(), actualPath);
                     location.setFilePath(actualPath);
                     result.updated++;
                 }
@@ -238,6 +252,8 @@ public class ArchiveMaintenanceService {
                         .forEach(retainedDuplicatePaths::add);
                 String actualPath = relativePath(storage, selected);
                 if (!actualPath.equals(location.getFilePath())) {
+                    log.info("Inventory actualizes location path for object {} on storage {}: {} -> {}",
+                            location.getId().getObjectId(), storageName, location.getFilePath(), actualPath);
                     location.setFilePath(actualPath);
                     result.updated++;
                 }
@@ -372,6 +388,8 @@ public class ArchiveMaintenanceService {
                 result.error(mediaId, target.getId().getStorageName(), "No healthy replica available for repair");
             } else {
                 result.repaired++;
+                log.info("Maintenance repaired replica for object {} on storage {}",
+                        target.getId().getObjectId(), target.getId().getStorageName());
                 updateMediaLocation(target, LocationState.AVAILABLE, result);
             }
         }
@@ -436,6 +454,8 @@ public class ArchiveMaintenanceService {
                 result.error(bucketId, target.getId().getStorageName(), "No healthy replica available for repair");
             } else {
                 result.repaired++;
+                log.info("Maintenance repaired ZIP replica for bucket {} on storage {}",
+                        target.getId().getObjectId(), target.getId().getStorageName());
                 updateBucketLocation(target, LocationState.AVAILABLE, result);
             }
         }
@@ -489,6 +509,7 @@ public class ArchiveMaintenanceService {
                 try {
                     Files.delete(path);
                     result.deleted++;
+                    log.info("Inventory deleted orphan file {} on storage {}", path, storageName);
                 } catch (IOException e) {
                     result.error(managed.id(), storageName, e);
                 }
@@ -590,6 +611,8 @@ public class ArchiveMaintenanceService {
             if (used < configured.getMaxSize()) {
                 continue;
             }
+            log.info("Storage {} reached max-size for archive {}: used={}, max={}",
+                    configured.getName(), archiveId, used, configured.getMaxSize());
             long targetFill = (long) (configured.getMaxSize() * archiveConfig.getRebalanceTargetFillRatio());
             boolean stop = false;
             while (used > targetFill && !stop) {
@@ -664,6 +687,8 @@ public class ArchiveMaintenanceService {
             });
             MediaLocationEntity moved = copyMediaLocation(source, destination.getStorage().getName());
             moveMediaLocation(source, moved);
+            log.info("Rebalanced Media {} from storage {} to storage {}",
+                    media.getId(), sourceName, destination.getStorage().getName());
             mediaLocations.remove(source);
             mediaLocations.add(moved);
             result.updated++;
@@ -701,6 +726,8 @@ public class ArchiveMaintenanceService {
             BucketLocationEntity moved = copyBucketLocation(source, destination.getStorage().getName());
             moved.setPhysicalEntryCount(countZipEntries(destinationPath));
             moveBucketLocation(source, moved);
+            log.info("Rebalanced ZIP bucket {} from storage {} to storage {}",
+                    bucketId, sourceName, destination.getStorage().getName());
             bucketLocations.remove(source);
             bucketLocations.add(moved);
             result.updated++;
@@ -856,6 +883,7 @@ public class ArchiveMaintenanceService {
 
     private static void rebuildZip(Path target, Set<String> removedEntries) throws IOException {
         Path temporary = null;
+        log.info("Rebuilding ZIP {} to remove {} orphan entries", target, removedEntries.size());
         try {
             Files.createDirectories(target.getParent());
             temporary = Files.createTempFile(target.getParent(), target.getFileName() + ".tmp-", "");
@@ -919,6 +947,7 @@ public class ArchiveMaintenanceService {
                 Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
             }
         } catch (AtomicMoveNotSupportedException e) {
+            log.warn("ATOMIC_MOVE is not supported for maintenance move {} -> {}; using fallback", source, target);
             if (replace) {
                 Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
             } else {
@@ -939,12 +968,16 @@ public class ArchiveMaintenanceService {
 
     private ConfigArchive archive(UUID archiveId) {
         if (archiveId == null) {
+            log.warn("Maintenance requested with null archive id");
             throw new IllegalArgumentException("Archive id cannot be null");
         }
         return archiveConfig.getArchives().stream()
                 .filter(archive -> archive.getId().equals(archiveId))
                 .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("Archive is not configured: " + archiveId));
+                .orElseThrow(() -> {
+                    log.warn("Maintenance requested for unconfigured archive {}", archiveId);
+                    return new IllegalArgumentException("Archive is not configured: " + archiveId);
+                });
     }
 
     private static ManagedName managedName(String fileName) {
@@ -997,10 +1030,12 @@ public class ArchiveMaintenanceService {
         private final List<MaintenanceError> errors = new ArrayList<>();
 
         private void error(UUID objectId, String storageName, Throwable failure) {
-            error(objectId, storageName, message(failure));
+            log.warn("Maintenance item error: objectId={}, storageName={}", objectId, storageName, failure);
+            errors.add(new MaintenanceError(objectId, storageName, message(failure)));
         }
 
         private void error(UUID objectId, String storageName, String message) {
+            log.warn("Maintenance item error: objectId={}, storageName={}, message={}", objectId, storageName, message);
             errors.add(new MaintenanceError(objectId, storageName, message));
         }
 

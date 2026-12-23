@@ -8,6 +8,7 @@ import context.archive.model.LocationState;
 import context.archive.model.MediaEntity;
 import context.archive.service.io.FilePathStrategy;
 import context.archive.service.io.StorageService;
+import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
 import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 
@@ -27,6 +28,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.zip.ZipFile;
 
+@Slf4j
 final class ActiveBucket {
 
     private final BucketEntity bucket;
@@ -48,6 +50,7 @@ final class ActiveBucket {
         this.createdAt = bucket.getCreatedAt();
         this.lastWriteAt = bucket.getLastWriteAt();
         List<IOException> failures = new ArrayList<>();
+        log.info("Opening ZIP bucket {} on {} selected storage(s)", bucket.getId(), selectedStorages.size());
         for (StorageService storage : selectedStorages) {
             String storageName = storage.getStorage().getName();
             BucketLocationEntity location = location(bucket, storageName, pathDepth);
@@ -63,11 +66,14 @@ final class ActiveBucket {
             } catch (RuntimeException e) {
                 location.setState(LocationState.MISSING);
                 failures.add(asIOException(e));
+                log.warn("Cannot open ZIP replica for bucket {} on storage {}", bucket.getId(), storageName, e);
             }
         }
         if (streams.isEmpty()) {
+            log.error("Cannot open any ZIP replica for bucket {}", bucket.getId());
             throw failure("Cannot open any ZIP replica for bucket " + bucket.getId(), failures);
         }
+        log.info("ZIP bucket {} is open with {} writable replica(s)", bucket.getId(), writableReplicas.size());
     }
 
     synchronized void append(MediaEntity media, byte[] bytes) {
@@ -90,13 +96,18 @@ final class ActiveBucket {
                     throw new IOException("ZIP finalization overhead exceeds remaining capacity on " + storageName);
                 }
                 appended++;
+                log.trace("Appended Media {} to bucket {} on storage {}, physical entries={}",
+                        media.getId(), bucket.getId(), storageName, physicalEntries);
             } catch (IOException | RuntimeException e) {
                 IOException failure = asIOException(e);
                 failures.add(failure);
+                log.warn("Append failed for Media {} in bucket {} on storage {}; degrading replica",
+                        media.getId(), bucket.getId(), storageName, e);
                 failReplica(storageName, failure);
             }
         }
         if (appended == 0) {
+            log.error("Cannot append Media {} to any ZIP replica of bucket {}", media.getId(), bucket.getId());
             throw failure("Cannot append any ZIP replica for bucket " + bucket.getId(), failures);
         }
         bucket.setMediaCount(bucket.getMediaCount() + 1);
@@ -112,14 +123,20 @@ final class ActiveBucket {
                 long currentOffset = storage.size(locations.get(storageName).getFilePath());
                 long reservation = ZipCapacity.admissionReservation(
                         physicalEntryCounts.get(storageName), currentOffset, bytes);
-                if (storage.remainingCapacity() < reservation) {
+                long remaining = storage.remainingCapacity();
+                if (remaining < reservation) {
+                    log.debug("Bucket {} has insufficient capacity on storage {}: remaining={}, reservation={}",
+                            bucket.getId(), storageName, remaining, reservation);
                     return false;
                 }
             } catch (RuntimeException e) {
+                log.warn("Capacity probe failed for bucket {} on storage {}; degrading replica",
+                        bucket.getId(), storageName, e);
                 failReplica(storageName, asIOException(e));
             }
         }
         if (writableReplicas.isEmpty()) {
+            log.error("No writable ZIP replicas remain for bucket {}", bucket.getId());
             throw new UncheckedIOException("No writable ZIP replicas for bucket " + bucket.getId(),
                     new IOException("All replica capacity checks failed"));
         }
@@ -128,26 +145,33 @@ final class ActiveBucket {
 
     synchronized void close() {
         if (bucket.getState() == BucketState.SEALED) {
+            log.trace("ZIP bucket {} is already sealed; no streams require close", bucket.getId());
             return;
         }
+        log.info("Closing ZIP bucket {}", bucket.getId());
         if (!closeSucceeded) {
             List<IOException> failures = closeOwnedReplicas();
             if (!closeSucceeded) {
                 bucket.setState(BucketState.ACTIVE);
                 bucket.setSealedAt(null);
+                log.error("Cannot close any ZIP replica for bucket {}", bucket.getId());
                 throw failure("Cannot close any ZIP replica for bucket " + bucket.getId(), failures);
             }
         }
         bucket.setState(BucketState.SEALED);
         bucket.setSealedAt(LocalDateTime.now(clock));
+        log.info("ZIP bucket {} sealed with mediaCount={}, size={}", bucket.getId(), bucket.getMediaCount(), bucket.getSize());
     }
 
     synchronized void closeRemaining() {
         if (streams.isEmpty()) {
+            log.trace("No remaining open streams for bucket {}", bucket.getId());
             return;
         }
+        log.info("Closing remaining replicas of bucket {}", bucket.getId());
         List<IOException> failures = closeOwnedReplicas();
         if (!failures.isEmpty()) {
+            log.error("Cannot close remaining replicas for bucket {}", bucket.getId());
             throw failure("Cannot close remaining ZIP replicas for bucket " + bucket.getId(), failures);
         }
     }
@@ -166,6 +190,7 @@ final class ActiveBucket {
             try {
                 boolean available = true;
                 if (closeFailedReplicas.contains(storageName)) {
+                    log.debug("Retrying raw output stream close for bucket {} on storage {}", bucket.getId(), storageName);
                     outputs.get(storageName).close();
                     if (Files.exists(storages.get(storageName).getRoot()
                             .resolve(locations.get(storageName).getFilePath()))) {
@@ -192,11 +217,14 @@ final class ActiveBucket {
                 }
                 locations.get(storageName).setLastCheckedAt(LocalDateTime.now(clock));
                 closeSucceeded = true;
+                log.info("Closed and released ZIP replica of bucket {} on storage {}", bucket.getId(), storageName);
             } catch (IOException | RuntimeException e) {
                 failures.add(asIOException(e));
                 writableReplicas.remove(storageName);
                 locations.get(storageName).setState(LocationState.MISSING);
                 locations.get(storageName).setLastCheckedAt(LocalDateTime.now(clock));
+                log.warn("Cannot close ZIP replica of bucket {} on storage {}; stream retained for retry",
+                        bucket.getId(), storageName, e);
             }
         }
         return failures;
@@ -229,6 +257,7 @@ final class ActiveBucket {
     }
 
     private void failReplica(String storageName, IOException failure) {
+        log.warn("Removing writable replica of bucket {} on storage {} from active append set", bucket.getId(), storageName);
         writableReplicas.remove(storageName);
         ZipArchiveOutputStream stream = streams.get(storageName);
         if (stream != null) {
@@ -240,6 +269,8 @@ final class ActiveBucket {
             } catch (IOException | RuntimeException closeFailure) {
                 closeFailedReplicas.add(storageName);
                 failure.addSuppressed(closeFailure);
+                log.warn("Cannot close failed replica stream for bucket {} on storage {}; retaining for cleanup",
+                        bucket.getId(), storageName, closeFailure);
             }
         }
         BucketLocationEntity location = locations.get(storageName);
@@ -250,6 +281,7 @@ final class ActiveBucket {
     private void verifyReadableZip(String storageName) throws IOException {
         String filePath = locations.get(storageName).getFilePath();
         try (ZipFile ignored = new ZipFile(storages.get(storageName).file(filePath))) {
+            log.trace("Verified readable ZIP for bucket {} on storage {}", bucket.getId(), storageName);
         }
     }
 

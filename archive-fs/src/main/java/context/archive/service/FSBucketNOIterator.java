@@ -8,6 +8,7 @@ import context.archive.model.MediaEntity;
 import context.archive.repository.MediaRepository;
 import context.archive.service.io.Checksums;
 import context.archive.service.io.FilePathStrategy;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.util.Pair;
 
 import java.io.Closeable;
@@ -29,6 +30,7 @@ import java.util.function.Function;
 /**
  * Low-level natural order iterator for fast iteration.
  */
+@Slf4j
 class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
 
     private final Map<String, Media> mediaByEntry;
@@ -88,6 +90,7 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
                 initializeReplica();
             }
         } catch (RuntimeException | Error e) {
+            log.error("Cannot initialize bucket iterator for bucket {}", bucketId, e);
             closeAfterFailure(e);
             throw e;
         }
@@ -114,12 +117,14 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
                         throw new IOException("ZIP is missing media entries " + missing
                                 + " in bucket " + bucketId + replicaDescription());
                     }
+                    log.debug("Bucket iterator reached complete EOF for bucket {}", bucketId);
                     close();
                     return false;
                 }
                 String entryName = entry.get().getFirst();
                 Media media = mediaByEntry.get(entryName);
                 if (media == null) {
+                    log.trace("Skipping unknown ZIP entry {} in bucket {}", entryName, bucketId);
                     continue;
                 }
                 if (!seenKnownEntries.add(entryName)) {
@@ -135,19 +140,22 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
                 next = Pair.of(media, bytes);
                 return true;
             } catch (IOException | RuntimeException e) {
+                log.warn("Iterator failure in bucket {}: {}", bucketId, e.getMessage());
                 if (inputFactory == null) {
+                    log.error("Cannot iterate bucket {} from direct input", bucketId, e);
                     closeAfterFailure(e);
                     throw e instanceof UncheckedIOException unchecked
-                            ? unchecked
-                            : new UncheckedIOException("Cannot iterate bucket " + bucketId, asIOException(e));
+                            ? unchecked : new UncheckedIOException("Cannot iterate bucket " + bucketId, asIOException(e));
                 }
                 failures.add(asIOException(e));
                 failCurrentReplica(e);
                 if (pendingLocations.isEmpty()) {
                     UncheckedIOException failure = iterationFailure();
+                    log.error("All ZIP replicas failed during iteration of bucket {}", bucketId, failure);
                     closeAfterFailure(failure);
                     throw failure;
                 }
+                log.info("Switching to another ZIP replica while iterating bucket {}", bucketId);
             }
         }
         return false;
@@ -156,6 +164,7 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
     @Override
     public Pair<Media, byte[]> next() {
         if (!hasNext()) {
+            log.debug("Requesting next item from exhausted bucket iterator {}", bucketId);
             throw new NoSuchElementException("Bucket ZIP is exhausted");
         }
         Pair<Media, byte[]> result = next;
@@ -171,8 +180,12 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
             closed = true;
             next = null;
             nextEntry = null;
+            log.debug("Closing bucket iterator for {} after {} emitted Media", bucketId, returnedEntries.size());
             try {
                 closeInput();
+            } catch (IOException e) {
+                log.error("Error closing ZIP input for bucket {}", bucketId, e);
+                throw e;
             } finally {
                 if (archiveLock != null) {
                     archiveLock.close();
@@ -186,6 +199,7 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
             try {
                 openNextReplica();
             } catch (IOException | RuntimeException e) {
+                log.warn("Cannot initialize bucket {} on candidate replica: {}", bucketId, e.getMessage());
                 failures.add(asIOException(e));
                 failCurrentReplica(e);
             }
@@ -200,6 +214,7 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
             return false;
         }
         currentLocation = pendingLocations.remove(0);
+        log.debug("Opening ZIP replica of bucket {} on storage {}", bucketId, currentLocation.getId().getStorageName());
         input = inputFactory.apply(currentLocation);
         for (String expectedEntry : returnedEntries) {
             Optional<Pair<String, byte[]>> entry;
@@ -220,12 +235,14 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
         try {
             closeInput();
         } catch (IOException closeFailure) {
+            log.warn("Error closing failed replica input for bucket {}", bucketId, closeFailure);
             failure.addSuppressed(closeFailure);
         }
         if (currentLocation != null && corruptionReporter != null) {
             try {
                 corruptionReporter.accept(currentLocation);
             } catch (RuntimeException reportFailure) {
+                log.error("Cannot persist CORRUPT state for bucket {} replica", bucketId, reportFailure);
                 failure.addSuppressed(reportFailure);
             }
         }
@@ -257,6 +274,7 @@ class FSBucketNOIterator implements Iterator<Pair<Media, byte[]>>, Closeable {
         try {
             close();
         } catch (IOException closeFailure) {
+            log.error("Error releasing iterator resources after failure for bucket {}", bucketId, closeFailure);
             failure.addSuppressed(closeFailure);
         }
     }

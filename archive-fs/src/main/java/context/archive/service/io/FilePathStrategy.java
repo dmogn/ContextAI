@@ -1,9 +1,12 @@
 package context.archive.service.io;
 
+import lombok.extern.slf4j.Slf4j;
+
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.UUID;
 
+@Slf4j
 public class FilePathStrategy {
 
     private static final String BINARY_MEDIA_EXTENSION = ".bin";
@@ -36,12 +39,14 @@ public class FilePathStrategy {
 
     static void validatePathDepth(int pathDepth) {
         if (pathDepth < 0 || pathDepth > 15) {
+            log.warn("Rejecting invalid path depth {}", pathDepth);
             throw new IllegalArgumentException("pathDepth must be between 0 and 15");
         }
     }
 
     private static String uuidToDirName(UUID uuid, int level) {
         if (level < 0 || level >= 16) {
+            log.warn("Rejecting invalid UUID directory level {}", level);
             throw new IllegalArgumentException("level should be between 0 and 15");
         }
         return toHexStringOnLevel(uuid, level+1);

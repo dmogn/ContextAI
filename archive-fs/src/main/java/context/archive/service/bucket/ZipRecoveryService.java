@@ -60,23 +60,39 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
 
     @Override
     public void afterSingletonsInstantiated() {
+        log.info("Starting archive recovery before application traffic is enabled");
         recoverActiveBuckets();
+        log.info("Archive recovery phase completed");
     }
 
     public void recoverActiveBuckets() {
-        for (BucketEntity bucket : bucketRepository.findByState(BucketState.ACTIVE)) {
-            archiveLockManager.withArchiveLock(bucket.getArchiveId(), () -> {
-                if (!activeBucketManager.hasOpenStreams(bucket.getId())) {
-                    recoverBucket(bucket);
-                }
-                return null;
-            });
+        List<BucketEntity> activeBuckets = bucketRepository.findByState(BucketState.ACTIVE);
+        log.info("Found {} unmanaged candidate bucket(s) in ACTIVE state for recovery scan", activeBuckets.size());
+        int recovered = 0;
+        for (BucketEntity bucket : activeBuckets) {
+            try {
+                archiveLockManager.withArchiveLock(bucket.getArchiveId(), () -> {
+                    if (!activeBucketManager.hasOpenStreams(bucket.getId())) {
+                        recoverBucket(bucket);
+                    } else {
+                        log.debug("Skipping bucket {} because open streams are managed by ActiveBucketManager", bucket.getId());
+                    }
+                    return null;
+                });
+                recovered++;
+            } catch (RuntimeException e) {
+                log.error("Recovery failed for bucket {} on archive {}", bucket.getId(), bucket.getArchiveId(), e);
+                throw e;
+            }
         }
+        log.info("Recovery scan processed {} ACTIVE bucket(s)", recovered);
     }
 
     Path recover(Path archive) {
         Path target = archive.toAbsolutePath().normalize();
         Path temporary = null;
+        long entries = 0;
+        log.info("Recovering ZIP structure from {}", target);
         try {
             temporary = Files.createTempFile(target.getParent(), target.getFileName() + ".recovery-", ".tmp");
             boolean sawLocalHeader = false;
@@ -92,6 +108,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                         if (!sawLocalHeader) {
                             throw e;
                         }
+                        log.warn("Truncated ZIP tail after local header in {}; stopping at last complete entry", target, e);
                         break;
                     }
                     if (entry == null) {
@@ -102,16 +119,20 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                     try {
                         input.transferTo(content);
                     } catch (IOException e) {
+                        log.warn("Incomplete last ZIP entry {} in {}; dropping incomplete tail", entry.getName(), target);
                         break;
                     }
                     output.putArchiveEntry(new ZipArchiveEntry(entry));
                     content.writeTo(output);
                     output.closeArchiveEntry();
+                    entries++;
                 }
             }
             moveAtomically(temporary, target);
+            log.info("ZIP recovery completed for {}: {} local entries retained", target, entries);
             return archive;
         } catch (IOException e) {
+            log.error("Cannot recover ZIP {}", target, e);
             throw new UncheckedIOException("Cannot recover ZIP " + target, e);
         } finally {
             deleteTemporary(temporary);
@@ -120,6 +141,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
 
     private void recoverBucket(BucketEntity bucket) {
         UUID bucketId = bucket.getId();
+        log.info("Recovering ACTIVE bucket {} for archive {}", bucketId, bucket.getArchiveId());
         Map<String, MediaEntity> expectedMedia = mediaRepository.findByBucketIdOrderById(bucketId).stream()
                 .collect(Collectors.toMap(media -> FilePathStrategy.entryName(media.getId()), Function.identity()));
         List<BucketLocationEntity> locations = bucketLocationRepository.findByIdObjectIdOrderByIdStorageNameAsc(bucketId);
@@ -137,6 +159,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                     replica.missing = true;
                     location.setState(LocationState.MISSING);
                     location.setLastCheckedAt(LocalDateTime.now(clock));
+                    log.warn("Recovery file is missing for bucket {} on storage {}", bucketId, storageName(location));
                     continue;
                 }
                 recover(replica.path);
@@ -149,6 +172,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                 }
             } catch (RuntimeException | IOException e) {
                 failures.add(asRuntimeException(e));
+                log.warn("Cannot recover replica for bucket {} on storage {}", bucketId, storageName(location), e);
             }
         }
 
@@ -165,6 +189,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
             IllegalStateException failure = new IllegalStateException(
                     "Cannot recover any valid replica for bucket " + bucketId + "; storages: " + storages);
             failures.forEach(failure::addSuppressed);
+            log.error("Cannot recover any valid replica for bucket {}", bucketId, failure);
             throw failure;
         }
 
@@ -195,6 +220,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                 }
                 location.setPhysicalEntryCount(countEntries(target));
                 location.setState(LocationState.AVAILABLE);
+                log.info("Repaired ZIP replica of bucket {} on storage {}", bucketId, storageName(location));
             } catch (RuntimeException | IOException e) {
                 location.setState(LocationState.CORRUPT);
                 log.warn("Cannot repair bucket {} replica on storage {}", bucketId, storageName(location), e);
@@ -205,6 +231,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         bucket.setState(BucketState.SEALED);
         bucket.setSealedAt(checkedAt);
         bucketRepository.save(bucket);
+        log.info("Recovery sealed bucket {} with source on storage {}", bucketId, storageName(source.location));
     }
 
     private long countEntries(Path archive) throws IOException {
@@ -232,9 +259,11 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
                 }
                 byte[] content = input.readAllBytes();
                 if (!found.add(entry.getName())) {
+                    log.warn("Duplicate media entry {} detected in {}", entry.getName(), archive);
                     throw new IOException("Duplicate media entry " + entry.getName() + " in " + archive);
                 }
                 if (archiveConfig.isVerifyChecksum() && !Checksums.matches(content, media.getChecksum())) {
+                    log.warn("Checksum mismatch for media {} in {}", media.getId(), archive);
                     throw new IOException("Checksum mismatch for media " + media.getId() + " in " + archive);
                 }
             }
@@ -242,6 +271,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         if (!found.equals(expectedMedia.keySet())) {
             Set<String> missing = new HashSet<>(expectedMedia.keySet());
             missing.removeAll(found);
+            log.warn("Recovered ZIP {} is missing media entries {}", archive, missing);
             throw new IOException("ZIP " + archive + " is missing media entries " + missing);
         }
     }
@@ -249,6 +279,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
     private void rewriteValidArchives(Path target, List<Path> sources) {
         Path normalizedTarget = target.toAbsolutePath().normalize();
         Path temporary = null;
+        log.info("Rebuilding ZIP {} from {} source(s)", normalizedTarget, sources.size());
         try {
             Files.createDirectories(normalizedTarget.getParent());
             temporary = Files.createTempFile(normalizedTarget.getParent(),
@@ -262,6 +293,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
             }
             moveAtomically(temporary, normalizedTarget);
         } catch (IOException e) {
+            log.error("Cannot rebuild ZIP {}", normalizedTarget, e);
             throw new UncheckedIOException("Cannot rebuild ZIP " + normalizedTarget, e);
         } finally {
             deleteTemporary(temporary);
@@ -297,6 +329,7 @@ public class ZipRecoveryService implements SmartInitializingSingleton {
         try {
             Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (AtomicMoveNotSupportedException e) {
+            log.warn("ATOMIC_MOVE is not supported during recovery from {} to {}; using fallback", source, target);
             Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }

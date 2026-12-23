@@ -2,6 +2,7 @@ package context.archive.service.io;
 
 import context.archive.model.Storage;
 import lombok.Getter;
+import lombok.extern.slf4j.Slf4j;
 
 import java.io.File;
 import java.io.IOException;
@@ -21,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.stream.Stream;
 
+@Slf4j
 public class StorageService {
 
     private static final ConcurrentMap<Path, TargetLock> TARGET_LOCKS = new ConcurrentHashMap<>();
@@ -40,7 +42,9 @@ public class StorageService {
             Path configuredRoot = Path.of(storage.getPath()).toAbsolutePath().normalize();
             Files.createDirectories(configuredRoot);
             root = configuredRoot.toRealPath();
+            log.debug("Initialized storage {} at real root {} with path depth {}", storage.getName(), root, pathDepth);
         } catch (IOException | InvalidPathException e) {
+            log.error("Cannot initialize storage {} at {}", storage.getName(), storage.getPath(), e);
             throw new UncheckedIOException("Cannot initialize storage " + storage.getName(), asIOException(e));
         }
     }
@@ -50,26 +54,36 @@ public class StorageService {
         Objects.requireNonNull(bytes, "bytes");
         String relativePath = FilePathStrategy.filePath(id, pathDepth);
         Path target = resolve(relativePath);
-        ensureCapacity(bytes.length);
-        TargetLock targetLock = acquireTargetLock(target);
         try {
-            synchronized (targetLock.monitor) {
-                if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
-                    throw new UncheckedIOException(new FileAlreadyExistsException(target.toString()));
+            ensureCapacity(bytes.length);
+            TargetLock targetLock = acquireTargetLock(target);
+            try {
+                synchronized (targetLock.monitor) {
+                    if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                        log.warn("Refusing to overwrite existing storage target {} on storage {}", target, storage.getName());
+                        throw new UncheckedIOException(new FileAlreadyExistsException(target.toString()));
+                    }
+                    createParentDirectories(target);
+                    writeAtomically(target, bytes, false);
                 }
-                createParentDirectories(target);
-                writeAtomically(target, bytes, false);
+                log.debug("Wrote object {} to storage {} at {}", id, storage.getName(), relativePath);
+                return relativePath;
+            } finally {
+                releaseTargetLock(target, targetLock);
             }
-            return relativePath;
-        } finally {
-            releaseTargetLock(target, targetLock);
+        } catch (RuntimeException e) {
+            log.debug("Storage write failed for object {} on storage {}", id, storage.getName(), e);
+            throw e;
         }
     }
 
     public byte[] read(String relativePath) {
         try {
-            return Files.readAllBytes(resolve(relativePath));
+            byte[] bytes = Files.readAllBytes(resolve(relativePath));
+            log.trace("Read {} bytes from storage {} at {}", bytes.length, storage.getName(), relativePath);
+            return bytes;
         } catch (IOException e) {
+            log.error("Cannot read {} from storage {}", relativePath, storage.getName(), e);
             throw new UncheckedIOException("Cannot read " + relativePath + " from storage " + storage.getName(), e);
         }
     }
@@ -86,6 +100,7 @@ public class StorageService {
         try {
             return managedBytes();
         } catch (IOException e) {
+            log.error("Cannot calculate used bytes of storage {}", storage.getName(), e);
             throw new UncheckedIOException("Cannot calculate used bytes of storage " + storage.getName(), e);
         }
     }
@@ -96,8 +111,11 @@ public class StorageService {
         Path target = resolve(relativePath);
         try {
             createParentDirectories(target);
-            return Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            OutputStream output = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            log.info("Opened ZIP output stream for bucket {} on storage {} at {}", id, storage.getName(), relativePath);
+            return output;
         } catch (IOException e) {
+            log.error("Cannot create archive {} in storage {}", relativePath, storage.getName(), e);
             throw new UncheckedIOException("Cannot create archive " + relativePath
                     + " in storage " + storage.getName(), e);
         }
@@ -111,15 +129,23 @@ public class StorageService {
             ensureCapacity(Math.max(0L, bytes.length - previousSize));
             createParentDirectories(target);
             writeAtomically(target, bytes, true);
+            log.debug("Replaced file on storage {} at {} (previous size={}, new size={})",
+                    storage.getName(), relativePath, previousSize, bytes.length);
         } catch (IOException e) {
+            log.error("Cannot replace {} in storage {}", relativePath, storage.getName(), e);
             throw new UncheckedIOException("Cannot replace " + relativePath + " in storage " + storage.getName(), e);
+        } catch (RuntimeException e) {
+            log.warn("Storage replace failed for {} on storage {}", relativePath, storage.getName(), e);
+            throw e;
         }
     }
 
     public synchronized void delete(String relativePath) {
         try {
-            Files.deleteIfExists(resolve(relativePath));
+            boolean deleted = Files.deleteIfExists(resolve(relativePath));
+            log.debug("Storage delete on {} for {}: {}", storage.getName(), relativePath, deleted ? "deleted" : "absent");
         } catch (IOException e) {
+            log.error("Cannot delete {} from storage {}", relativePath, storage.getName(), e);
             throw new UncheckedIOException("Cannot delete " + relativePath + " from storage " + storage.getName(), e);
         }
     }
@@ -128,6 +154,7 @@ public class StorageService {
         try {
             return Files.size(resolve(relativePath));
         } catch (IOException e) {
+            log.error("Cannot size {} in storage {}", relativePath, storage.getName(), e);
             throw new UncheckedIOException("Cannot size " + relativePath + " in storage " + storage.getName(), e);
         }
     }
@@ -141,26 +168,31 @@ public class StorageService {
             long configuredSpace = Math.max(0L, storage.getMaxSize() - managedBytes());
             return Math.min(usableSpace, configuredSpace);
         } catch (IOException e) {
+            log.error("Cannot calculate capacity of storage {}", storage.getName(), e);
             throw new UncheckedIOException("Cannot calculate capacity of storage " + storage.getName(), e);
         }
     }
 
     private Path resolve(String relativePath) {
         if (relativePath == null || relativePath.isBlank()) {
+            log.warn("Rejecting empty relative path on storage {}", storage.getName());
             throw new IllegalArgumentException("Path must be a non-empty relative path");
         }
         try {
             Path path = Path.of(relativePath);
             if (path.isAbsolute() || path.getRoot() != null) {
+                log.warn("Rejecting non-relative path {} on storage {}", relativePath, storage.getName());
                 throw new IllegalArgumentException("Path must be relative to storage root: " + relativePath);
             }
             Path resolved = root.resolve(path).normalize();
             if (!resolved.startsWith(root) || resolved.equals(root)) {
+                log.warn("Rejecting path escaping storage root: {} on storage {}", relativePath, storage.getName());
                 throw new IllegalArgumentException("Path escapes storage root: " + relativePath);
             }
             verifyExistingAncestorWithinRoot(resolved, relativePath);
             return resolved;
         } catch (InvalidPathException e) {
+            log.warn("Rejecting invalid storage path {} on storage {}: {}", relativePath, storage.getName(), e.getMessage());
             throw new IllegalArgumentException("Invalid storage path: " + relativePath, e);
         }
     }
@@ -172,9 +204,12 @@ public class StorageService {
         }
         try {
             if (existing == null || !existing.toRealPath().startsWith(root)) {
+                log.warn("Path escapes storage root through existing ancestor: {} on storage {}",
+                        relativePath, storage.getName());
                 throw new IllegalArgumentException("Path escapes storage root: " + relativePath);
             }
         } catch (IOException e) {
+            log.error("Cannot resolve {} in storage {}", relativePath, storage.getName(), e);
             throw new UncheckedIOException("Cannot resolve " + relativePath + " in storage " + storage.getName(), e);
         }
     }
@@ -183,15 +218,20 @@ public class StorageService {
         try {
             Files.createDirectories(target.getParent());
             if (!target.getParent().toRealPath().startsWith(root)) {
+                log.warn("Parent directory escaped storage root for target {}", target);
                 throw new IllegalArgumentException("Path escapes storage root: " + target);
             }
         } catch (IOException e) {
+            log.error("Cannot create directory for {}", target, e);
             throw new UncheckedIOException("Cannot create directory for " + target, e);
         }
     }
 
     private void ensureCapacity(long additionalBytes) {
-        if (additionalBytes > remainingCapacity()) {
+        long remaining = remainingCapacity();
+        if (additionalBytes > remaining) {
+            log.warn("Storage {} has insufficient capacity: additional={}, remaining={}",
+                    storage.getName(), additionalBytes, remaining);
             throw new IllegalStateException("Storage " + storage.getName() + " does not have enough capacity");
         }
     }
@@ -212,6 +252,7 @@ public class StorageService {
         try {
             return Files.size(path);
         } catch (IOException e) {
+            log.error("Cannot size file {}", path, e);
             throw new UncheckedIOException("Cannot size " + path, e);
         }
     }
@@ -223,12 +264,14 @@ public class StorageService {
             Files.write(temporary, bytes);
             move(temporary, target, replace);
         } catch (IOException | UnsupportedOperationException e) {
+            log.error("Cannot write file {} on storage {}", target, storage.getName(), e);
             throw new UncheckedIOException("Cannot write " + target, asIOException(e));
         } finally {
             if (temporary != null) {
                 try {
                     Files.deleteIfExists(temporary);
                 } catch (IOException e) {
+                    log.error("Cannot delete temporary file {}", temporary, e);
                     throw new UncheckedIOException("Cannot delete temporary file " + temporary, e);
                 }
             }
@@ -236,14 +279,17 @@ public class StorageService {
     }
 
     private static TargetLock acquireTargetLock(Path target) {
-        return TARGET_LOCKS.compute(target, (path, existing) -> {
-            TargetLock lock = existing == null ? new TargetLock() : existing;
-            lock.users++;
-            return lock;
+        TargetLock lock = TARGET_LOCKS.compute(target, (path, existing) -> {
+            TargetLock current = existing == null ? new TargetLock() : existing;
+            current.users++;
+            return current;
         });
+        log.trace("Acquired target lock for path {}", target);
+        return lock;
     }
 
     private static void releaseTargetLock(Path target, TargetLock lock) {
+        log.trace("Releasing target lock for path {}", target);
         TARGET_LOCKS.computeIfPresent(target, (path, current) -> {
             if (current != lock) {
                 return current;
@@ -261,6 +307,7 @@ public class StorageService {
                 Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
             }
         } catch (AtomicMoveNotSupportedException e) {
+            log.warn("ATOMIC_MOVE is not supported from {} to {}; using non-atomic fallback", source, target);
             if (replace) {
                 Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
             } else {

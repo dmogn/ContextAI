@@ -1,5 +1,8 @@
 package context.archive.service.bucket;
 
+import lombok.extern.slf4j.Slf4j;
+
+@Slf4j
 final class ZipCapacity {
 
     private static final long ENTRY_NAME_BYTES = 32L;
@@ -22,16 +25,26 @@ final class ZipCapacity {
     }
 
     static long admissionReservation(long existingEntries, long currentOffset, long contentBytes) {
-        long compressionBound = Math.addExact(contentBytes,
-                Math.addExact((contentBytes >> 12) + (contentBytes >> 14) + (contentBytes >> 25), 13L));
-        boolean zip64Entry = contentBytes >= UINT32_MAX || compressionBound >= UINT32_MAX;
-        long localEntry = Math.addExact(LOCAL_HEADER_BYTES + ENTRY_NAME_BYTES
-                        + (zip64Entry ? LOCAL_ZIP64_EXTRA_BYTES + ZIP64_DATA_DESCRIPTOR_BYTES
-                        : DATA_DESCRIPTOR_BYTES),
-                compressionBound);
-        long entries = Math.incrementExact(existingEntries);
-        long centralDirectoryOffset = Math.addExact(currentOffset, localEntry);
-        return Math.addExact(localEntry, finalizationOverhead(entries, centralDirectoryOffset));
+        try {
+            long compressionBound = Math.addExact(contentBytes,
+                    Math.addExact((contentBytes >> 12) + (contentBytes >> 14) + (contentBytes >> 25), 13L));
+            boolean zip64Entry = contentBytes >= UINT32_MAX || compressionBound >= UINT32_MAX;
+            long localEntry = Math.addExact(LOCAL_HEADER_BYTES + ENTRY_NAME_BYTES
+                            + (zip64Entry ? LOCAL_ZIP64_EXTRA_BYTES + ZIP64_DATA_DESCRIPTOR_BYTES
+                            : DATA_DESCRIPTOR_BYTES),
+                    compressionBound);
+            long entries = Math.incrementExact(existingEntries);
+            long centralDirectoryOffset = Math.addExact(currentOffset, localEntry);
+            long reservation = Math.addExact(localEntry, finalizationOverhead(entries, centralDirectoryOffset));
+            if (zip64Entry) {
+                log.trace("ZIP64 entry reservation applied: contentBytes={}, reservation={}", contentBytes, reservation);
+            }
+            return reservation;
+        } catch (ArithmeticException e) {
+            log.error("ZIP admission reservation overflow: existingEntries={}, currentOffset={}, contentBytes={}",
+                    existingEntries, currentOffset, contentBytes, e);
+            throw e;
+        }
     }
 
     static long finalizationOverhead(long entries) {
@@ -39,11 +52,17 @@ final class ZipCapacity {
     }
 
     static long finalizationOverhead(long entries, long centralDirectoryOffset) {
-        long centralDirectory = Math.multiplyExact(entries,
-                CENTRAL_HEADER_BYTES + ENTRY_NAME_BYTES + CENTRAL_ZIP64_EXTRA_BYTES);
-        long endRecords = END_OF_CENTRAL_DIRECTORY_BYTES
-                + (entries >= UINT16_MAX || centralDirectoryOffset >= UINT32_MAX
-                ? ZIP64_END_RECORDS_BYTES : 0);
-        return Math.addExact(centralDirectory, endRecords);
+        try {
+            long centralDirectory = Math.multiplyExact(entries,
+                    CENTRAL_HEADER_BYTES + ENTRY_NAME_BYTES + CENTRAL_ZIP64_EXTRA_BYTES);
+            long endRecords = END_OF_CENTRAL_DIRECTORY_BYTES
+                    + (entries >= UINT16_MAX || centralDirectoryOffset >= UINT32_MAX
+                    ? ZIP64_END_RECORDS_BYTES : 0);
+            return Math.addExact(centralDirectory, endRecords);
+        } catch (ArithmeticException e) {
+            log.error("ZIP finalization overhead overflow: entries={}, centralDirectoryOffset={}",
+                    entries, centralDirectoryOffset, e);
+            throw e;
+        }
     }
 }

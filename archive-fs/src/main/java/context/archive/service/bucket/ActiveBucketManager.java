@@ -11,6 +11,7 @@ import context.archive.service.ArchiveLockManager;
 import context.archive.service.io.StorageRegistry;
 import context.archive.service.io.StorageService;
 import jakarta.annotation.PreDestroy;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -27,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 @Component
+@Slf4j
 public class ActiveBucketManager {
 
     private final ArchiveConfig archiveConfig;
@@ -72,6 +74,8 @@ public class ActiveBucketManager {
         if (active != null) {
             registerRollback(active, false);
             if (exceedsLimits(active.getBucket(), bytes) || !active.hasCapacity(bytes.length)) {
+                log.info("Rotating ZIP bucket {} for archive {} due to size, count or capacity limit",
+                        active.getBucket().getId(), archiveId);
                 closeBucket(active.getBucket().getId());
                 active = null;
             }
@@ -85,10 +89,12 @@ public class ActiveBucketManager {
             active.append(media, bytes);
             save(active);
         } catch (RuntimeException e) {
+            log.error("Append transaction step failed for Media {} in bucket {}", media.getId(), active.getBucket().getId(), e);
             discardAfterFailedAppend(active, created, e);
             throw e;
         }
         if (reachedLimits(active.getBucket())) {
+            log.info("ZIP bucket {} reached limits after Media append", active.getBucket().getId());
             closeBucket(active.getBucket().getId());
         }
         return active.getBucket();
@@ -96,6 +102,7 @@ public class ActiveBucketManager {
 
     public void closeBucket(UUID bucketId) {
         if (bucketId == null) {
+            log.trace("closeBucket called with null id; nothing to close");
             return;
         }
         ActiveBucket active = activeById.get(bucketId);
@@ -115,9 +122,11 @@ public class ActiveBucketManager {
         try {
             active.close();
         } catch (RuntimeException closeFailure) {
+            log.warn("Failed to close active bucket {}; persisting recoverable state", bucketId, closeFailure);
             try {
                 save(active);
             } catch (RuntimeException saveFailure) {
+                log.error("Failed to persist state after close error for bucket {}", bucketId, saveFailure);
                 closeFailure.addSuppressed(saveFailure);
             }
             throw closeFailure;
@@ -128,6 +137,7 @@ public class ActiveBucketManager {
             BucketEntity bucket = active.getBucket();
             active.restore(bucket.getMediaCount(), bucket.getSize(), active.getLastWriteAt(),
                     BucketState.ACTIVE, null);
+            log.error("Failed to persist sealed state for bucket {}; restored in-memory ACTIVE state", bucketId, saveFailure);
             throw saveFailure;
         }
         activeById.remove(bucketId, active);
@@ -143,6 +153,7 @@ public class ActiveBucketManager {
         try {
             pending.closeRemaining();
         } catch (RuntimeException closeFailure) {
+            log.warn("Pending cleanup failed for bucket {}; retaining resources for retry", bucketId, closeFailure);
             try {
                 saveCleanup(pending);
             } catch (RuntimeException saveFailure) {
@@ -152,6 +163,7 @@ public class ActiveBucketManager {
         }
         saveCleanup(pending);
         pendingCloseById.remove(bucketId, pending);
+        log.debug("Pending cleanup completed for bucket {}", bucketId);
     }
 
     private void saveCleanup(ActiveBucket pending) {
@@ -163,6 +175,7 @@ public class ActiveBucketManager {
     private void retainForCleanup(ActiveBucket active) {
         if (active.hasOpenStreams()) {
             pendingCloseById.put(active.getBucket().getId(), active);
+            log.debug("Bucket {} retained for pending resource cleanup", active.getBucket().getId());
         } else {
             pendingCloseById.remove(active.getBucket().getId(), active);
         }
@@ -177,10 +190,12 @@ public class ActiveBucketManager {
                 closeWithConsistency(candidate.getBucket().getArchiveId(), () -> {
                     ActiveBucket active = activeById.get(bucketId);
                     if (active != null && expired(active, LocalDateTime.now(clock))) {
+                        log.info("Closing expired ZIP bucket {}", bucketId);
                         closeBucketInternal(bucketId);
                     }
                 });
             } catch (RuntimeException e) {
+                log.warn("Scheduled bucket close failed for bucket {}", bucketId, e);
                 if (failure == null) {
                     failure = e;
                 } else {
@@ -193,6 +208,7 @@ public class ActiveBucketManager {
             try {
                 closeWithConsistency(pending.getBucket().getArchiveId(), () -> closePendingInternal(bucketId));
             } catch (RuntimeException e) {
+                log.warn("Scheduled pending cleanup failed for bucket {}", bucketId, e);
                 if (failure == null) {
                     failure = e;
                 } else {
@@ -201,6 +217,7 @@ public class ActiveBucketManager {
             }
         }
         if (failure != null) {
+            log.error("Scheduled bucket maintenance completed with failures", failure);
             throw failure;
         }
     }
@@ -223,6 +240,7 @@ public class ActiveBucketManager {
     }
 
     public void closeForArchive(UUID archiveId) {
+        log.debug("Closing all active and pending buckets for archive {}", archiveId);
         RuntimeException failure = null;
         UUID bucketId = activeIdByArchive.get(archiveId);
         if (bucketId != null) {
@@ -247,12 +265,15 @@ public class ActiveBucketManager {
             }
         }
         if (failure != null) {
+            log.error("Cannot close all buckets for archive {}", archiveId, failure);
             throw failure;
         }
     }
 
     @PreDestroy
     public void closeAll() {
+        log.info("Graceful shutdown: closing {} active and {} pending buckets",
+                activeById.size(), pendingCloseById.size());
         RuntimeException failure = null;
         for (UUID bucketId : new ArrayList<>(activeById.keySet())) {
             try {
@@ -277,6 +298,7 @@ public class ActiveBucketManager {
             }
         }
         if (failure != null) {
+            log.error("Graceful shutdown completed with bucket close failures", failure);
             throw failure;
         }
     }
@@ -302,6 +324,7 @@ public class ActiveBucketManager {
         ActiveBucket active = new ActiveBucket(bucket, storages, archiveConfig.getPathDepth(), clock);
         activeById.put(bucket.getId(), active);
         activeIdByArchive.put(archiveId, bucket.getId());
+        log.info("Created active ZIP bucket {} for archive {}", bucket.getId(), archiveId);
         return active;
     }
 
@@ -311,6 +334,7 @@ public class ActiveBucketManager {
     }
 
     private void discardAfterFailedAppend(ActiveBucket active, boolean created, RuntimeException failure) {
+        log.warn("Discarding failed append state for bucket {}, created={}", active.getBucket().getId(), created);
         activeById.remove(active.getBucket().getId(), active);
         activeIdByArchive.remove(active.getBucket().getArchiveId(), active.getBucket().getId());
         try {
@@ -322,6 +346,7 @@ public class ActiveBucketManager {
                 save(active);
             }
         } catch (RuntimeException closeFailure) {
+            log.error("Cannot cleanly discard failed bucket {}", active.getBucket().getId(), closeFailure);
             failure.addSuppressed(closeFailure);
         }
         retainForCleanup(active);
@@ -354,6 +379,7 @@ public class ActiveBucketManager {
                 if (status != STATUS_ROLLED_BACK) {
                     return;
                 }
+                log.warn("Transaction rolled back for ZIP bucket {}; reconciling in-memory and physical state", bucket.getId());
                 try {
                     active.restore(mediaCount, size, lastWriteAt, state, sealedAt);
                     if (created) {
@@ -362,6 +388,7 @@ public class ActiveBucketManager {
                         try {
                             active.close();
                         } catch (RuntimeException e) {
+                            log.error("Cannot close rolled-back bucket {}; orphan ZIP requires recovery", bucket.getId(), e);
                             throw new IllegalStateException("Cannot close rolled-back bucket " + bucket.getId()
                                     + "; its orphan ZIP requires recovery", e);
                         } finally {
@@ -381,6 +408,7 @@ public class ActiveBucketManager {
                         reconcileAfterRollback(active);
                     }
                 } catch (IllegalStateException e) {
+                    log.error("Rollback reconciliation failed for bucket {}", bucket.getId(), e);
                     captureCompletionFailure(e);
                 }
             }
@@ -403,6 +431,7 @@ public class ActiveBucketManager {
             transaction.setPropagationBehavior(TransactionTemplate.PROPAGATION_REQUIRES_NEW);
             transaction.executeWithoutResult(ignored -> save(active));
         } catch (RuntimeException e) {
+            log.error("Cannot reconcile bucket {} after rollback; physical and database states may differ", bucketId, e);
             throw new IllegalStateException("Cannot reconcile bucket " + bucketId
                     + " after rollback; physical and database states may differ", e);
         }
@@ -412,6 +441,9 @@ public class ActiveBucketManager {
         return archiveConfig.getArchives().stream()
                 .filter(candidate -> candidate.getId().equals(archiveId))
                 .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("Archive is not configured: " + archiveId));
+                .orElseThrow(() -> {
+                    log.warn("Archive {} is not configured for ZIP bucket operation", archiveId);
+                    return new IllegalArgumentException("Archive is not configured: " + archiveId);
+                });
     }
 }

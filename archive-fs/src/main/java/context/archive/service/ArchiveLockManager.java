@@ -1,5 +1,6 @@
 package context.archive.service;
 
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.Objects;
@@ -10,6 +11,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 @Component
+@Slf4j
 public class ArchiveLockManager {
 
     private final ConcurrentMap<UUID, ArchiveLock> locks = new ConcurrentHashMap<>();
@@ -19,6 +21,9 @@ public class ArchiveLockManager {
         Objects.requireNonNull(action, "action");
         try (ArchiveLockHandle ignored = lockArchive(archiveId)) {
             return action.get();
+        } catch (RuntimeException | Error e) {
+            log.debug("Operation under archive lock failed for archive {}", archiveId, e);
+            throw e;
         }
     }
 
@@ -34,6 +39,7 @@ public class ArchiveLockManager {
         Objects.requireNonNull(archiveId, "archiveId");
         ConcurrentMap<Thread, Integer> owners = iteratorOwners.get(archiveId);
         if (owners != null && owners.containsKey(Thread.currentThread())) {
+            log.warn("Rejecting maintenance for archive {}: current thread owns an open iterator", archiveId);
             throw new IllegalStateException("Maintenance cannot run for archive " + archiveId
                     + " while the current thread owns an open bucket iterator; close the iterator first");
         }
@@ -41,12 +47,14 @@ public class ArchiveLockManager {
 
     private ArchiveLockHandle lockArchive(UUID archiveId, boolean iterator) {
         Objects.requireNonNull(archiveId, "archiveId");
+        log.trace("Acquiring archive lock for archive {}, iterator={}", archiveId, iterator);
         ArchiveLock lock = acquire(archiveId);
         lock.mutex.lock();
         if (iterator) {
             iteratorOwners.computeIfAbsent(archiveId, ignored -> new ConcurrentHashMap<>())
                     .merge(Thread.currentThread(), 1, Integer::sum);
         }
+        log.trace("Acquired archive lock for archive {}, iterator={}", archiveId, iterator);
         return new ArchiveLockHandle(archiveId, lock, iterator);
     }
 
@@ -93,6 +101,7 @@ public class ArchiveLockManager {
         public void close() {
             if (!closed) {
                 closed = true;
+                log.trace("Releasing archive lock for archive {}, iterator={}", archiveId, iterator);
                 if (iterator) {
                     releaseIterator(archiveId);
                 }
