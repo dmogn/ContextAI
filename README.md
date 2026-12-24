@@ -12,7 +12,7 @@ platform, so engineering teams can move from ad-hoc prompting to a controlled so
 
 ### Features
 
-- Coordinate continuous improvement across projects and tasks, from high-level goals to implementation details.
+- Multi-level planning across projects, features, and tasks.
 - Assemble rich LLM context from complex multimodal graphs using advanced RAG with boundaries check.
 - Execute development workflows server-side and integrate the Factory with enterprise CI/CD pipelines.
 - Orchestrate agents with goal decomposition, access controls, pre-execution decision reviews, and action validation rules.
